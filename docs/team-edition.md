@@ -11,9 +11,9 @@ This repository contains a minimal team-edition integration with two parts:
 
 Windows development requires:
 
-1. Node.js 22.13 or newer (the repository currently declares pnpm 11.3.0).
+1. Node.js 24.18 or newer (the repository currently declares pnpm 12.5.1).
 2. pnpm via Corepack.
-3. Rust 1.95.0 with `rustfmt` and `clippy`.
+3. Rust 1.98.1 with `rustfmt` and `clippy`.
 4. Visual Studio 2022 Build Tools with **Desktop development with C++**, the
    MSVC toolset, and a Windows 10/11 SDK.
 5. WebView2 Runtime (normally already present on Windows 10/11).

@@ -14,7 +14,8 @@ use crate::{
 };
 use anyhow::{Context as _, Result, bail};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use clash_verge_logging::{Type, logging};
+use clash_verge_logging::{Type, logging, logging_error};
+use futures::StreamExt as _;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_yaml_ng::Mapping;
@@ -23,6 +24,7 @@ use std::{
     collections::HashMap,
     fs::OpenOptions,
     io::Write as _,
+    net::IpAddr,
     path::{Path, PathBuf},
     process::Stdio,
     sync::atomic::{AtomicBool, Ordering},
@@ -57,6 +59,14 @@ const TAILSCALE_DEVICE_KEY_RENEWAL_WINDOW_SECONDS: u64 = 60 * 60;
 const TAILSCALE_RELEASES_URL: &str = "https://api.github.com/repos/tailscale/tailscale/releases/latest";
 const TAILSCALE_RELEASES_PAGE_URL: &str = "https://github.com/tailscale/tailscale/releases/latest";
 const CLOUDFLARE_RELEASES_URL: &str = "https://developers.cloudflare.com/cloudflare-one/team-and-resources/devices/cloudflare-one-client/download/index.md";
+// Access is included in managed split tunnels that exclude general web traffic.
+const CLOUDFLARE_TRACE_URLS: [&str; 3] = [
+    "https://cloudflareaccess.com/cdn-cgi/trace",
+    "https://www.cloudflare.com/cdn-cgi/trace",
+    "https://one.one.one.one/cdn-cgi/trace",
+];
+const CLOUDFLARE_PROBE_TIMEOUT: Duration = Duration::from_secs(6);
+const WARP_CLI_TIMEOUT: Duration = Duration::from_secs(5);
 // Team requests run through an Access-protected Worker, so a cold isolate or
 // a transient edge connection should not leave the desktop command hanging
 // indefinitely. Keep the retry window short enough for the UI while allowing
@@ -78,18 +88,16 @@ static TEAM_HTTP_CLIENT: once_cell::sync::Lazy<reqwest::Client> = once_cell::syn
 // redeem the same token or overwrite a newer token on disk.
 static SESSION_REFRESH_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 static TAILSCALE_CONNECTION_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static CLOUDFLARE_CONNECTION_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 // Keep session writes serialized and replace the encrypted blob atomically.
 // Background account/profile updates otherwise can overlap on Windows, where
 // a reader may observe a partially truncated file during `fs::write`.
 static SESSION_WRITE_LOCK: Mutex<()> = Mutex::new(());
 static BACKGROUND_STARTED: AtomicBool = AtomicBool::new(false);
-/// Cloudflare location observed immediately before WARP is connected. This is
-/// the route supplied by Clash TUN in the documented verification flow.
+/// Last non-WARP location observed through the explicit Clash proxy.
 static CLASH_TUN_LOCATION: once_cell::sync::Lazy<Mutex<Option<CloudflareTrace>>> =
     once_cell::sync::Lazy::new(|| Mutex::new(None));
-/// Cloudflare location observed through a direct request before WARP is
-/// connected. This is kept separately from the Clash TUN baseline so the UI
-/// can accept either a matching proxy node or a matching local network route.
+/// Last non-WARP system route. Disabling HTTP proxies does not bypass TUN.
 static LOCAL_NETWORK_LOCATION: once_cell::sync::Lazy<Mutex<Option<CloudflareTrace>>> =
     once_cell::sync::Lazy::new(|| Mutex::new(None));
 /// Last explicit `tailscale netcheck` result requested by the UI. The probe
@@ -300,6 +308,10 @@ pub struct CloudflareOneStatus {
     pub exit_region: Option<String>,
     pub exit_city: Option<String>,
     pub exit_colo: Option<String>,
+    pub probe_ip: Option<String>,
+    pub probe_country: Option<String>,
+    pub probe_colo: Option<String>,
+    pub probe_url: Option<String>,
     pub warp_enabled: Option<bool>,
     pub warp_tunnel_colo: Option<String>,
     pub clash_tun_location: Option<String>,
@@ -536,7 +548,7 @@ fn save_session(session: &TeamSession) -> Result<()> {
     let _write_guard = SESSION_WRITE_LOCK.lock();
     let temporary = path.with_extension(format!("tmp-{}", random_urlsafe(8)?));
     std::fs::write(&temporary, encrypted)?;
-    if let Err(error) = crate::utils::server::replace_file_atomic(&temporary, &path) {
+    if let Err(error) = std::fs::rename(&temporary, &path) {
         let _ = std::fs::remove_file(&temporary);
         return Err(error).with_context(|| format!("failed to replace team session: {}", path.display()));
     }
@@ -1112,11 +1124,10 @@ async fn warp_cli_output(program: &Path, args: &[&str]) -> Result<std::process::
     let mut command = Command::new(program);
     #[cfg(windows)]
     command.creation_flags(0x08000000);
-    command
-        .args(args)
-        .stdin(Stdio::null())
-        .output()
+    command.args(args).stdin(Stdio::null()).kill_on_drop(true);
+    tokio::time::timeout(WARP_CLI_TIMEOUT, command.output())
         .await
+        .with_context(|| format!("{} timed out", program.display()))?
         .with_context(|| format!("{} is unavailable", program.display()))
 }
 
@@ -1277,7 +1288,7 @@ async fn fetch_update_text(url: &str) -> Result<String> {
     let mut errors = Vec::new();
     for proxy_type in [ProxyType::Localhost, ProxyType::System, ProxyType::None] {
         match network
-            .get_with_interrupt(
+            .get(
                 url,
                 proxy_type,
                 Some(8),
@@ -1287,10 +1298,7 @@ async fn fetch_update_text(url: &str) -> Result<String> {
             .await
         {
             Ok(response) if response.status().is_success() => {
-                return response
-                    .text_with_charset()
-                    .map(str::to_owned)
-                    .context("failed to read update response body");
+                return Ok(response.text().to_owned());
             }
             Ok(response) => errors.push(format!("HTTP {}", response.status())),
             Err(error) => errors.push(error.to_string()),
@@ -1388,9 +1396,9 @@ fn parse_cloudflare_trace(text: &str) -> CloudflareTrace {
             continue;
         }
         match key.trim() {
-            "ip" => trace.ip = Some(value.to_string()),
-            "loc" => trace.country = Some(value.to_string()),
-            "colo" => trace.colo = Some(value.to_string()),
+            "ip" => trace.ip = value.parse::<IpAddr>().ok().map(|ip| ip.to_string()),
+            "loc" if !location_key(value).is_empty() => trace.country = Some(value.to_string()),
+            "colo" if !location_key(value).is_empty() => trace.colo = Some(value.to_string()),
             "warp" => {
                 trace.warp_enabled = match value.to_ascii_lowercase().as_str() {
                     "on" | "plus" | "true" | "1" => Some(true),
@@ -1410,13 +1418,51 @@ struct CloudflareTrace {
     country: Option<String>,
     colo: Option<String>,
     warp_enabled: Option<bool>,
+    source: Option<String>,
+}
+
+fn location_key(value: &str) -> String {
+    value
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn country_key(value: &str) -> String {
+    let key = location_key(value);
+    match key.as_str() {
+        "mo" | "mac" | "macau" | "macao" | "macaosar" | "macausar" | "澳门" | "澳門" => "mo",
+        "hk" | "hkg" | "hongkong" | "hongkongsar" | "香港" => "hk",
+        "sg" | "sgp" | "singapore" | "新加坡" => "sg",
+        "tw" | "twn" | "taiwan" | "台湾" | "臺灣" | "台灣" => "tw",
+        "cn" | "chn" | "china" | "中国" | "中國" => "cn",
+        "jp" | "jpn" | "japan" | "日本" => "jp",
+        "kr" | "kor" | "southkorea" | "republicofkorea" | "韩国" | "韓國" => "kr",
+        "us" | "usa" | "unitedstates" | "unitedstatesofamerica" | "美国" | "美國" => "us",
+        "gb" | "gbr" | "uk" | "unitedkingdom" | "英国" | "英國" => "gb",
+        _ => return key,
+    }
+    .to_string()
+}
+
+fn colo_key(value: &str) -> String {
+    let key = location_key(value);
+    match key.as_str() {
+        "mfm" | "mo" | "mac" | "macau" | "macao" | "澳门" | "澳門" => "mfm",
+        "hkg" | "hk" | "hongkong" | "香港" => "hkg",
+        "sin" | "sg" | "sgp" | "singapore" | "新加坡" => "sin",
+        "nrt" | "hnd" | "tyo" | "tokyo" | "东京" | "東京" => "tyo",
+        "kix" | "itm" | "osa" | "osaka" | "大阪" => "osa",
+        "icn" | "gmp" | "sel" | "seoul" | "首尔" | "首爾" => "sel",
+        "jfk" | "ewr" | "lga" | "nyc" | "newyork" | "newyorkcity" | "纽约" | "紐約" => "nyc",
+        "lhr" | "lgw" | "lcy" | "stn" | "ltn" | "lon" | "london" | "伦敦" | "倫敦" => "lon",
+        _ => return key,
+    }
+    .to_string()
 }
 
 impl CloudflareTrace {
-    const fn has_location(&self) -> bool {
-        self.ip.is_some() || self.country.is_some() || self.colo.is_some()
-    }
-
     fn location_label(&self) -> Option<String> {
         let parts = [self.country.as_deref(), self.colo.as_deref()]
             .into_iter()
@@ -1429,13 +1475,36 @@ impl CloudflareTrace {
     }
 
     fn location_matches(&self, other: &Self) -> Option<bool> {
-        // A colo is the most specific value. If both probes expose one, a
-        // different colo is a real mismatch even when the country is equal.
-        if let (Some(left), Some(right)) = (self.colo.as_deref(), other.colo.as_deref()) {
-            return Some(left.eq_ignore_ascii_case(right));
+        let countries = (
+            self.country.as_deref().map(country_key),
+            other.country.as_deref().map(country_key),
+        );
+        if let (Some(left), Some(right)) = (&countries.0, &countries.1)
+            && left != right
+        {
+            return Some(false);
         }
-        if let (Some(left), Some(right)) = (self.country.as_deref(), other.country.as_deref()) {
-            return Some(left.eq_ignore_ascii_case(right));
+        let city = |trace: &Self| {
+            trace.colo.as_deref().map(colo_key).or_else(|| {
+                // Only these regions identify a city without a separate colo.
+                trace
+                    .country
+                    .as_deref()
+                    .and_then(|country| match country_key(country).as_str() {
+                        "mo" => Some("mfm".to_string()),
+                        "hk" => Some("hkg".to_string()),
+                        "sg" => Some("sin".to_string()),
+                        _ => None,
+                    })
+            })
+        };
+        match (city(self), city(other)) {
+            (Some(left), Some(right)) => return Some(left == right),
+            (Some(_), None) | (None, Some(_)) => return None,
+            (None, None) => {}
+        }
+        if let (Some(left), Some(right)) = countries {
+            return Some(left == right);
         }
         if self.country.is_none()
             && self.colo.is_none()
@@ -1443,46 +1512,70 @@ impl CloudflareTrace {
             && other.colo.is_none()
             && let (Some(left), Some(right)) = (self.ip.as_deref(), other.ip.as_deref())
         {
-            return Some(left.eq_ignore_ascii_case(right));
+            return Some(left.parse::<IpAddr>().ok()? == right.parse::<IpAddr>().ok()?);
         }
         None
     }
 }
 
-async fn cloudflare_trace_with_proxy(proxy_type: ProxyType) -> Result<CloudflareTrace> {
-    let response = NetworkManager::new()
-        .get_with_interrupt(
-            "https://www.cloudflare.com/cdn-cgi/trace",
-            proxy_type,
-            Some(5),
-            Some("clash-verge-rev".into()),
-            false,
-        )
-        .await
-        .context("Cloudflare trace request failed")?;
+fn apply_cloudflare_trace(
+    result: &mut CloudflareOneStatus,
+    trace: CloudflareTrace,
+    clash_location: Option<&CloudflareTrace>,
+    local_location: Option<&CloudflareTrace>,
+) {
+    // A tunnel colo identifies ingress, never proof that this HTTP probe used WARP.
+    if trace.warp_enabled == Some(true) && trace.ip.is_some() {
+        result.location_match = clash_location.and_then(|baseline| baseline.location_matches(&trace));
+        result.local_location_match = local_location.and_then(|baseline| baseline.location_matches(&trace));
+        result.exit_ip = trace.ip.clone();
+        result.exit_country = trace.country.clone();
+        result.exit_colo = trace.colo.clone();
+    }
+    result.probe_ip = trace.ip;
+    result.probe_country = trace.country;
+    result.probe_colo = trace.colo;
+    result.probe_url = trace.source;
+    result.warp_enabled = trace.warp_enabled;
+}
+
+async fn cloudflare_trace_at(url: &str, proxy_type: ProxyType) -> Result<CloudflareTrace> {
+    let network = NetworkManager::new();
+    let response = tokio::time::timeout(
+        CLOUDFLARE_PROBE_TIMEOUT,
+        network.get(url, proxy_type, Some(5), Some("clash-verge-rev".into()), false),
+    )
+    .await
+    .context("Cloudflare trace timed out")?
+    .context("Cloudflare trace request failed")?;
     if !response.status().is_success() {
         bail!("Cloudflare trace returned an error: {}", response.status());
     }
-    Ok(parse_cloudflare_trace(
-        response
-            .text_with_charset()
-            .context("failed to read Cloudflare trace response")?,
-    ))
+    let mut trace = parse_cloudflare_trace(response.text());
+    if trace.ip.is_none() || trace.warp_enabled.is_none() {
+        bail!("Cloudflare trace did not contain a valid IP and WARP status");
+    }
+    trace.source = Some(url.to_string());
+    Ok(trace)
 }
 
 async fn cloudflare_trace() -> Result<CloudflareTrace> {
-    cloudflare_trace_with_proxy(ProxyType::None).await
-}
-
-fn cloudflare_location_trace(trace: &CloudflareTrace, tunnel_colo: Option<&str>) -> Option<CloudflareTrace> {
-    if trace.warp_enabled != Some(false) {
-        return Some(trace.clone());
+    let mut probes = futures::stream::FuturesUnordered::new();
+    for url in CLOUDFLARE_TRACE_URLS {
+        probes.push(cloudflare_trace_at(url, ProxyType::None));
     }
-    tunnel_colo.map(|colo| CloudflareTrace {
-        colo: Some(colo.to_string()),
-        warp_enabled: Some(true),
-        ..CloudflareTrace::default()
-    })
+    let mut fallback = None;
+    let mut errors = Vec::new();
+    while let Some(result) = probes.next().await {
+        match result {
+            Ok(trace) if trace.warp_enabled == Some(true) => return Ok(trace),
+            Ok(trace) => {
+                fallback.get_or_insert(trace);
+            }
+            Err(error) => errors.push(format!("{error:#}")),
+        }
+    }
+    fallback.with_context(|| format!("Cloudflare probes failed: {}", errors.join("; ")))
 }
 
 fn clear_cloudflare_location_baselines() {
@@ -1491,22 +1584,35 @@ fn clear_cloudflare_location_baselines() {
 }
 
 async fn capture_cloudflare_location_baselines() {
-    let tun_enabled = Config::verge().await.latest_arc().enable_tun_mode.unwrap_or(false);
     clear_cloudflare_location_baselines();
-    if !tun_enabled {
-        return;
-    }
+    refresh_cloudflare_location_baselines().await;
+}
+
+async fn refresh_cloudflare_location_baselines() {
+    // A proxy bypass does not bypass TUN. These are observed routes, not a
+    // guarantee of the physical ISP route. Never cache a WARP route as baseline.
     let (local_result, clash_result) = tokio::join!(
-        cloudflare_trace_with_proxy(ProxyType::None),
-        cloudflare_trace_with_proxy(ProxyType::Localhost),
+        cloudflare_trace_at(CLOUDFLARE_TRACE_URLS[1], ProxyType::None),
+        cloudflare_trace_at(CLOUDFLARE_TRACE_URLS[1], ProxyType::Localhost),
     );
-    let local_location = local_result.ok().filter(CloudflareTrace::has_location);
-    let clash_location = clash_result.ok().filter(CloudflareTrace::has_location);
-    *LOCAL_NETWORK_LOCATION.lock() = local_location;
-    *CLASH_TUN_LOCATION.lock() = clash_location;
+    if let Ok(trace) = local_result
+        && trace.warp_enabled == Some(false)
+    {
+        *LOCAL_NETWORK_LOCATION.lock() = Some(trace);
+    }
+    if let Ok(trace) = clash_result
+        && trace.warp_enabled == Some(false)
+    {
+        *CLASH_TUN_LOCATION.lock() = Some(trace);
+    }
 }
 
 async fn cloudflare_one_status_snapshot() -> CloudflareOneStatus {
+    let _guard = CLOUDFLARE_CONNECTION_LOCK.lock().await;
+    cloudflare_one_status_snapshot_inner().await
+}
+
+async fn cloudflare_one_status_snapshot_inner() -> CloudflareOneStatus {
     let checked_at = now();
     let mut result = CloudflareOneStatus {
         last_checked_at: checked_at,
@@ -1557,6 +1663,9 @@ async fn cloudflare_one_status_snapshot() -> CloudflareOneStatus {
     }
 
     if !result.running || !result.connected {
+        if !result.running || status.to_ascii_lowercase().contains("disconnected") {
+            clear_cloudflare_location_baselines();
+        }
         return result;
     }
     let tunnel_colo = warp_cli_output(&program, &["tunnel", "stats"])
@@ -1564,32 +1673,15 @@ async fn cloudflare_one_status_snapshot() -> CloudflareOneStatus {
         .ok()
         .filter(|output| output.status.success())
         .and_then(|output| parse_warp_tunnel_colo(&warp_cli_text(&output)));
-    result.warp_tunnel_colo = tunnel_colo.clone();
-    match cloudflare_trace().await {
+    result.warp_tunnel_colo = tunnel_colo;
+    let (trace_result, ()) = tokio::join!(cloudflare_trace(), refresh_cloudflare_location_baselines());
+    let clash_location = CLASH_TUN_LOCATION.lock().clone();
+    let local_location = LOCAL_NETWORK_LOCATION.lock().clone();
+    result.clash_tun_location = clash_location.as_ref().and_then(CloudflareTrace::location_label);
+    result.local_network_location = local_location.as_ref().and_then(CloudflareTrace::location_label);
+    match trace_result {
         Ok(trace) => {
-            let tun_enabled = Config::verge().await.latest_arc().enable_tun_mode.unwrap_or(false);
-            if !tun_enabled {
-                clear_cloudflare_location_baselines();
-            }
-            let clash_location = tun_enabled.then(|| CLASH_TUN_LOCATION.lock().clone()).flatten();
-            let local_location = tun_enabled.then(|| LOCAL_NETWORK_LOCATION.lock().clone()).flatten();
-            let location_trace = cloudflare_location_trace(&trace, tunnel_colo.as_deref());
-            result.clash_tun_location = clash_location.as_ref().and_then(CloudflareTrace::location_label);
-            result.location_match = location_trace.as_ref().and_then(|route| {
-                clash_location
-                    .as_ref()
-                    .and_then(|baseline| baseline.location_matches(route))
-            });
-            result.local_network_location = local_location.as_ref().and_then(CloudflareTrace::location_label);
-            result.local_location_match = location_trace.as_ref().and_then(|route| {
-                local_location
-                    .as_ref()
-                    .and_then(|baseline| baseline.location_matches(route))
-            });
-            result.exit_ip = trace.ip;
-            result.exit_country = trace.country;
-            result.exit_colo = trace.colo;
-            result.warp_enabled = trace.warp_enabled;
+            apply_cloudflare_trace(&mut result, trace, clash_location.as_ref(), local_location.as_ref());
         }
         Err(error) => result.error = Some(error.to_string()),
     }
@@ -2179,7 +2271,7 @@ pub async fn status() -> Result<TeamStatus> {
     let profiles = Config::profiles().await;
     let latest = profiles.latest_arc();
     let managed_profile_installed = latest.get_item(MANAGED_PROFILE_UID).is_ok();
-    let managed_profile_active = latest.is_current_profile_index(&MANAGED_PROFILE_UID.into());
+    let managed_profile_active = latest.current.as_deref() == Some(MANAGED_PROFILE_UID);
     // The two local network clients are independent. Probe them together so a
     // slow WARP trace does not add its latency to every Tailscale status read.
     let (mut tailscale, cloudflare_one) = tokio::join!(tailscale_status_snapshot(), cloudflare_one_status_snapshot(),);
@@ -2187,21 +2279,15 @@ pub async fn status() -> Result<TeamStatus> {
         && is_current_team_tailscale_node(&tailscale, &session)
         && tailscale_device_key_needs_renewal(&tailscale)
     {
-        match ensure_tailscale_team_connection().await {
-            Ok(()) => {
-                tailscale = tailscale_status_snapshot().await;
-                session = load_session()?;
-            }
-            Err(error) => {
-                logging!(
-                    warn,
-                    Type::Config,
-                    "automatic Tailscale device key renewal failed: {error:#}"
-                );
-                tailscale = tailscale_status_snapshot().await;
-                session = load_session()?;
-            }
+        if let Err(error) = ensure_tailscale_team_connection().await {
+            logging!(
+                warn,
+                Type::Config,
+                "automatic Tailscale device key renewal failed: {error:#}"
+            );
         }
+        tailscale = tailscale_status_snapshot().await;
+        session = load_session()?;
     }
     let netcheck_cache = NETCHECK_CACHE.lock().clone();
     if let Some((checked_at, netcheck)) = netcheck_cache {
@@ -2247,14 +2333,10 @@ pub async fn status() -> Result<TeamStatus> {
         tailscale = tailscale_status_snapshot().await;
     }
     if let Some(info) = session.as_ref().and_then(|value| value.tailscale.as_ref()) {
-        if tailscale.node_id.is_none() {
-            tailscale.node_id = info.node_id.clone();
-        }
+        tailscale.node_id = tailscale.node_id.or_else(|| info.node_id.clone());
         tailscale.key_issued_at = info.key_issued_at;
         tailscale.key_expires_at = info.key_expires_at;
-        if tailscale.device_key_expires_at.is_none() {
-            tailscale.device_key_expires_at = info.device_key_expires_at;
-        }
+        tailscale.device_key_expires_at = tailscale.device_key_expires_at.or(info.device_key_expires_at);
         tailscale.role = info.role.clone();
         tailscale.tag = info.tag.clone();
     }
@@ -2347,6 +2429,7 @@ pub async fn check_cloudflare_one_update() -> Result<TeamStatus> {
 }
 
 async fn cloudflare_one_command(action: &str) -> Result<CloudflareOneStatus> {
+    let _guard = CLOUDFLARE_CONNECTION_LOCK.lock().await;
     let (program, _) = find_warp_cli().await?;
 
     if action == "connect" {
@@ -2356,9 +2439,7 @@ async fn cloudflare_one_command(action: &str) -> Result<CloudflareOneStatus> {
         let current_status = warp_cli_output(&program, &["status"]).await;
         match current_status {
             Ok(output) if output.status.success() => {
-                if parse_warp_connected(&warp_cli_text(&output)) {
-                    clear_cloudflare_location_baselines();
-                } else {
+                if !parse_warp_connected(&warp_cli_text(&output)) {
                     capture_cloudflare_location_baselines().await;
                 }
             }
@@ -2375,7 +2456,7 @@ async fn cloudflare_one_command(action: &str) -> Result<CloudflareOneStatus> {
         }
         bail!("warp-cli {action} failed: {detail}");
     }
-    Ok(cloudflare_one_status_snapshot().await)
+    Ok(cloudflare_one_status_snapshot_inner().await)
 }
 
 pub async fn connect_cloudflare_one() -> Result<TeamStatus> {
@@ -2633,6 +2714,17 @@ fn parse_subscription_info(value: Option<&reqwest::header::HeaderValue>) -> Team
     }
 }
 
+async fn refresh_managed_profile_runtime() {
+    match CoreManager::global().update_config_with_force(false).await {
+        Ok(outcome) if outcome.is_valid() => {
+            logging_error!(Type::Config, Config::sync_dns_override().await);
+            handle::Handle::refresh_clash();
+        }
+        Ok(outcome) => logging!(warn, Type::Config, "managed profile refresh skipped: {}", outcome),
+        Err(error) => logging!(error, Type::Config, "managed profile refresh failed: {error}"),
+    }
+}
+
 pub async fn sync_managed_profile() -> Result<TeamStatus> {
     let config = load_config()?;
     let mut session = usable_session().await?;
@@ -2684,7 +2776,7 @@ pub async fn sync_managed_profile() -> Result<TeamStatus> {
             file_data: Some(data.into()),
             ..PrfItem::default()
         };
-        profiles::profiles_draft_update_item_safe(&MANAGED_PROFILE_UID.into(), &mut item).await?;
+        profiles::profiles_update_item_safe(MANAGED_PROFILE_UID, &mut item).await?;
     } else {
         let mut item = PrfItem {
             uid: Some(MANAGED_PROFILE_UID.into()),
@@ -2727,16 +2819,9 @@ pub async fn sync_managed_profile() -> Result<TeamStatus> {
         account.quota = Some(quota);
     }
     save_session(&session)?;
-    let is_current = Config::profiles()
-        .await
-        .latest_arc()
-        .is_current_profile_index(&MANAGED_PROFILE_UID.into());
+    let is_current = Config::profiles().await.latest_arc().current.as_deref() == Some(MANAGED_PROFILE_UID);
     if is_current {
-        match CoreManager::global().update_config_with_force(false).await {
-            Ok(outcome) if outcome.is_valid() => handle::Handle::refresh_clash(),
-            Ok(outcome) => logging!(warn, Type::Config, "managed profile refresh skipped: {}", outcome),
-            Err(error) => logging!(error, Type::Config, "managed profile refresh failed: {error}"),
-        }
+        refresh_managed_profile_runtime().await;
     }
     handle::Handle::refresh_profiles();
     status().await
@@ -2807,14 +2892,72 @@ mod cloudflare_location_tests {
     }
 
     #[test]
-    fn uses_tunnel_colo_when_trace_bypasses_warp() {
-        let trace = parse_cloudflare_trace("loc=MO\ncolo=MFM\nwarp=off\n");
+    fn never_reports_a_bypass_or_unknown_probe_as_the_warp_exit() {
         let baseline = parse_cloudflare_trace("colo=MFM\n");
+        for state in ["off", "unknown", ""] {
+            let trace = parse_cloudflare_trace(&format!("ip=203.0.113.10\nloc=MO\ncolo=MFM\nwarp={state}\n"));
+            let mut result = CloudflareOneStatus {
+                warp_tunnel_colo: Some("MFM".into()),
+                ..CloudflareOneStatus::default()
+            };
+            apply_cloudflare_trace(&mut result, trace, Some(&baseline), Some(&baseline));
+            assert!(result.exit_ip.is_none());
+            assert!(result.location_match.is_none());
+            assert!(result.local_location_match.is_none());
+            assert_eq!(result.probe_ip.as_deref(), Some("203.0.113.10"));
+        }
+    }
 
-        assert!(
-            cloudflare_location_trace(&trace, Some("MFM"))
-                .is_some_and(|route| baseline.location_matches(&route) == Some(true))
-        );
+    #[test]
+    fn reports_only_the_verified_warp_probe_as_exit() {
+        let trace = parse_cloudflare_trace("ip=2001:db8::1\nloc=MO\ncolo=MFM\nwarp=on\n");
+        let baseline = parse_cloudflare_trace("loc=Macao\n");
+        let mut result = CloudflareOneStatus::default();
+        apply_cloudflare_trace(&mut result, trace, Some(&baseline), None);
+        assert_eq!(result.exit_ip.as_deref(), Some("2001:db8::1"));
+        assert_eq!(result.location_match, Some(true));
+        assert_eq!(result.local_location_match, None);
+    }
+
+    #[test]
+    fn rejects_invalid_trace_bodies_and_ip_addresses() {
+        for text in [
+            "<html>Access login</html>",
+            "ip=not-an-ip\nwarp=on\n",
+            "ip=198.51.100.1:443\nwarp=on",
+        ] {
+            assert!(parse_cloudflare_trace(text).ip.is_none());
+        }
+        let trace = parse_cloudflare_trace("ip=2001:0DB8:0:0:0:0:0:1\nloc=---\ncolo=---\nwarp=plus\n");
+        assert_eq!(trace.ip.as_deref(), Some("2001:db8::1"));
+        assert!(trace.country.is_none());
+        assert!(trace.colo.is_none());
+        assert_eq!(trace.warp_enabled, Some(true));
+    }
+
+    #[test]
+    fn matches_location_aliases_without_merging_different_cities() {
+        for (left, right) in [
+            ("loc=Macau\ncolo=MFM", "loc=MO\ncolo=Macao"),
+            ("loc=MAC\ncolo=澳门", "loc=Macao SAR\ncolo=MFM"),
+            ("loc=Hong Kong", "loc=HKG\ncolo=HKG"),
+            ("loc=SGP", "loc=Singapore\ncolo=SIN"),
+            ("loc=Japan\ncolo=NRT", "loc=JP\ncolo=HND"),
+            ("loc=US\ncolo=JFK", "loc=USA\ncolo=NYC"),
+            ("loc=UK\ncolo=LHR", "loc=GB\ncolo=London"),
+        ] {
+            let left = parse_cloudflare_trace(left);
+            let right = parse_cloudflare_trace(right);
+            assert_eq!(left.location_matches(&right), Some(true), "{left:?} != {right:?}");
+            assert_eq!(right.location_matches(&left), Some(true));
+        }
+        for (left, right) in [("NRT", "KIX"), ("SJC", "SFO"), ("HKG", "MFM"), ("LAX", "LAS")] {
+            assert_eq!(
+                parse_cloudflare_trace(&format!("colo={left}"))
+                    .location_matches(&parse_cloudflare_trace(&format!("colo={right}"))),
+                Some(false),
+            );
+        }
     }
 
     #[test]
@@ -2839,15 +2982,22 @@ mod cloudflare_location_tests {
         let direct = parse_cloudflare_trace("ip=203.0.113.10\n");
         let warp = parse_cloudflare_trace("ip=203.0.113.10\n");
 
-        assert!(direct.has_location());
+        assert!(direct.ip.is_some());
         assert_eq!(direct.location_matches(&warp), Some(true));
     }
 
     #[test]
     fn reports_no_match_when_no_shared_location_field_exists() {
-        let direct = parse_cloudflare_trace("colo=MFM\n");
-        let warp = parse_cloudflare_trace("loc=MO\n");
+        let direct = parse_cloudflare_trace("colo=NRT\n");
+        let warp = parse_cloudflare_trace("loc=JP\n");
 
+        assert_eq!(direct.location_matches(&warp), None);
+    }
+
+    #[test]
+    fn country_alone_does_not_prove_the_same_city() {
+        let direct = parse_cloudflare_trace("loc=US\n");
+        let warp = parse_cloudflare_trace("loc=USA\ncolo=LAX\n");
         assert_eq!(direct.location_matches(&warp), None);
     }
 

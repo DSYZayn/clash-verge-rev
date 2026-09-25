@@ -1,5 +1,6 @@
 import { RestartAltRounded } from '@mui/icons-material'
 import {
+  Alert,
   Box,
   Button,
   FormControl,
@@ -33,10 +34,12 @@ import {
   Switch,
 } from '@/components/base'
 import { useClash } from '@/hooks/use-clash'
+import { useProfiles } from '@/hooks/use-profiles'
+import { useVerge } from '@/hooks/use-verge'
 import { showNotice } from '@/services/notice-service'
 import { useThemeMode } from '@/services/states'
 import type { MonacoEditorInstance } from '@/types/monaco'
-import getSystem from '@/utils/get-system'
+import { MONACO_FONT_FAMILY } from '@/utils/font-family'
 
 const Item = styled(ListItem)(() => ({
   padding: '5px 2px',
@@ -158,10 +161,7 @@ function mergeTailscaleFakeIpFilter(
   filters: string[],
   mode: FakeIpFilterMode,
 ): string[] {
-  const defaults =
-    mode === 'blacklist'
-      ? DEFAULT_TAILSCALE_FAKE_IP_FILTER
-      : []
+  const defaults = mode === 'blacklist' ? DEFAULT_TAILSCALE_FAKE_IP_FILTER : []
 
   return [...filters, ...defaults.filter((filter) => !filters.includes(filter))]
 }
@@ -218,11 +218,7 @@ const DEFAULT_DNS_CONFIG = {
   ],
   fallback: [],
   'nameserver-policy': DEFAULT_TAILSCALE_NAMESERVER_POLICY,
-  'proxy-server-nameserver': [
-    'https://doh.pub/dns-query',
-    'https://dns.alidns.com/dns-query',
-    'tls://223.5.5.5',
-  ],
+  'proxy-server-nameserver': [],
   'direct-nameserver': [],
   'direct-nameserver-follow-policy': false,
   'fallback-filter': {
@@ -235,7 +231,14 @@ const DEFAULT_DNS_CONFIG = {
 
 export function DnsViewer({ ref }: { ref?: Ref<DialogRef> }) {
   const { t } = useTranslation()
-  const { clash, mutateClash } = useClash()
+  const { mutateClash } = useClash()
+  const { verge } = useVerge()
+  const { current: currentProfile } = useProfiles()
+  const dnsEnabled = currentProfile
+    ? (verge?.profile_dns_settings?.[currentProfile.uid]?.enabled ??
+      verge?.enable_dns_settings ??
+      false)
+    : false
   const themeMode = useThemeMode()
 
   const [open, setOpen] = useState(false)
@@ -267,7 +270,7 @@ export function DnsViewer({ ref }: { ref?: Ref<DialogRef> }) {
     fallbackDomain: string
     nameserverPolicy: string
     hosts: string // hosts设置，独立于dns
-  }>({
+  }>(() => ({
     enable: DEFAULT_DNS_CONFIG.enable,
     listen: DEFAULT_DNS_CONFIG.listen,
     enhancedMode: DEFAULT_DNS_CONFIG['enhanced-mode'],
@@ -301,7 +304,7 @@ export function DnsViewer({ ref }: { ref?: Ref<DialogRef> }) {
       DEFAULT_TAILSCALE_NAMESERVER_POLICY,
     ),
     hosts: '',
-  })
+  }))
 
   // Prevent YAML-to-form sync before configuration loads.
   const [yamlContent, setYamlContent] = useReducer(
@@ -407,8 +410,7 @@ export function DnsViewer({ ref }: { ref?: Ref<DialogRef> }) {
       listen: values.listen,
       'enhanced-mode': values.enhancedMode,
       'fake-ip-range': values.fakeIpRange,
-      'fake-ip-range6':
-        values.fakeIpRange6 || DEFAULT_DNS_CONFIG['fake-ip-range6'],
+      'fake-ip-range6': values.fakeIpRange6,
       'fake-ip-filter-mode': values.fakeIpFilterMode,
       'prefer-h3': values.preferH3,
       'respect-rules': values.respectRules,
@@ -421,6 +423,7 @@ export function DnsViewer({ ref }: { ref?: Ref<DialogRef> }) {
       ),
       'default-nameserver': parseList(values.defaultNameserver),
       nameserver: parseList(values.nameserver),
+      'nameserver-policy': parseNameserverPolicy(values.nameserverPolicy),
       'direct-nameserver-follow-policy': values.directNameserverFollowPolicy,
       'fallback-filter': {
         geoip: values.fallbackGeoip,
@@ -452,10 +455,7 @@ export function DnsViewer({ ref }: { ref?: Ref<DialogRef> }) {
       config.dns = dnsConfig
     }
 
-    const hosts = parseHosts(values.hosts)
-    if (Object.keys(hosts).length > 0) {
-      config.hosts = hosts
-    }
+    config.hosts = parseHosts(values.hosts)
 
     setYamlContent(yaml.dump(config, { forceQuotes: true }))
   }, [generateDnsConfig, values.hosts])
@@ -544,13 +544,12 @@ export function DnsViewer({ ref }: { ref?: Ref<DialogRef> }) {
 
   const initDnsConfig = useCallback(async () => {
     try {
-      const dnsConfigExists = await invoke<boolean>(
-        'check_dns_config_exists',
+      const dnsConfig = await invoke<string | null>(
+        'get_dns_config_content',
         {},
       )
 
-      if (dnsConfigExists) {
-        const dnsConfig = await invoke<string>('get_dns_config_content', {})
+      if (dnsConfig !== null) {
         const config = yaml.load(dnsConfig) as any
 
         updateValuesFromConfig(config)
@@ -588,10 +587,7 @@ export function DnsViewer({ ref }: { ref?: Ref<DialogRef> }) {
           config.dns = dnsConfig
         }
 
-        const hosts = parseHosts(values.hosts)
-        if (Object.keys(hosts).length > 0) {
-          config.hosts = hosts
-        }
+        config.hosts = parseHosts(values.hosts)
       } else {
         const parsedConfig = yaml.load(yamlContent)
         if (typeof parsedConfig !== 'object' || parsedConfig === null) {
@@ -641,7 +637,7 @@ export function DnsViewer({ ref }: { ref?: Ref<DialogRef> }) {
         return
       }
 
-      if (clash?.dns?.enable) {
+      if (dnsEnabled) {
         await invoke('apply_dns_config', { apply: true })
         mutateClash()
       }
@@ -729,6 +725,9 @@ export function DnsViewer({ ref }: { ref?: Ref<DialogRef> }) {
       onCancel={() => setOpen(false)}
       onOk={onSave}
     >
+      <Alert severity="info" sx={{ mb: 2 }}>
+        {t('settings.modals.dns.dialog.profileScope')}
+      </Alert>
       <Typography
         variant="body2"
         color="warning.main"
@@ -1164,9 +1163,7 @@ export function DnsViewer({ ref }: { ref?: Ref<DialogRef> }) {
             padding: {
               top: 33,
             },
-            fontFamily: `Fira Code, JetBrains Mono, Roboto Mono, "Source Code Pro", Consolas, Menlo, Monaco, monospace, "Courier New", "Apple Color Emoji"${
-              getSystem() === 'windows' ? ', twemoji mozilla' : ''
-            }`,
+            fontFamily: MONACO_FONT_FAMILY,
             fontLigatures: false,
             smoothScrolling: true,
           }}

@@ -1,5 +1,5 @@
 use crate::{config::Config, singleton, utils::dirs};
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use chrono::Utc;
 use clash_verge_logging::{Type, logging};
 use parking_lot::RwLock;
@@ -47,17 +47,20 @@ impl SilentUpdater {
 
     fn write_cache(bytes: &[u8], version: &str) -> Result<()> {
         let cache_dir = Self::cache_dir()?;
-        std::fs::create_dir_all(&cache_dir)?;
+        std::fs::create_dir_all(&cache_dir)
+            .with_context(|| format!("failed to create update cache directory {}", cache_dir.display()))?;
 
         let bin_path = cache_dir.join("pending_update.bin");
-        std::fs::write(&bin_path, bytes)?;
+        std::fs::write(&bin_path, bytes)
+            .with_context(|| format!("failed to write update cache {}", bin_path.display()))?;
 
         let meta = UpdateCacheMeta {
             version: version.to_string(),
             downloaded_at: Utc::now().to_rfc3339(),
         };
         let meta_path = cache_dir.join("pending_update.json");
-        std::fs::write(&meta_path, serde_json::to_string_pretty(&meta)?)?;
+        std::fs::write(&meta_path, serde_json::to_string_pretty(&meta)?)
+            .with_context(|| format!("failed to write update metadata {}", meta_path.display()))?;
 
         logging!(
             info,
@@ -71,7 +74,7 @@ impl SilentUpdater {
 
     fn read_cache_bytes() -> Result<Vec<u8>> {
         let bin_path = Self::cache_dir()?.join("pending_update.bin");
-        Ok(std::fs::read(bin_path)?)
+        std::fs::read(&bin_path).with_context(|| format!("failed to read update cache {}", bin_path.display()))
     }
 
     fn read_cache_meta() -> Result<UpdateCacheMeta> {
@@ -85,12 +88,24 @@ impl SilentUpdater {
             && cache_dir.exists()
         {
             if let Err(e) = std::fs::remove_dir_all(&cache_dir) {
-                logging!(warn, Type::System, "Failed to delete update cache: {e}");
+                logging!(
+                    warn,
+                    Type::System,
+                    "Failed to delete update cache {}: {e}",
+                    cache_dir.display()
+                );
             } else {
                 logging!(info, Type::System, "Update cache deleted");
             }
         }
     }
+}
+
+pub fn is_build_to_stable(current: &str, remote: &str) -> bool {
+    let Some((base, build)) = current.trim_start_matches('v').split_once('+') else {
+        return false;
+    };
+    !build.is_empty() && !base.contains('-') && base == remote.trim_start_matches('v')
 }
 
 /// Compares semantic-version components, including prerelease identifiers.
@@ -178,7 +193,7 @@ impl SilentUpdater {
 
         let cached_version = &meta.version;
 
-        if version_lte(cached_version, current_version) {
+        if !is_build_to_stable(current_version, cached_version) && version_lte(cached_version, current_version) {
             logging!(
                 info,
                 Type::System,
@@ -210,7 +225,7 @@ impl SilentUpdater {
                 logging!(
                     warn,
                     Type::System,
-                    "Failed to read cached update bytes: {e}, cleaning up"
+                    "Failed to read cached update bytes: {e:#}, cleaning up"
                 );
                 Self::delete_cache();
                 return false;
@@ -429,12 +444,6 @@ impl SilentUpdater {
 
 impl SilentUpdater {
     async fn check_and_download(&self, app_handle: &tauri::AppHandle) -> Result<()> {
-        let is_portable = *dirs::PORTABLE_FLAG.get().unwrap_or(&false);
-        if is_portable {
-            logging!(debug, Type::System, "Silent update skipped: portable build");
-            return Ok(());
-        }
-
         let auto_check = Config::verge().await.latest_arc().auto_check_update.unwrap_or(true);
         if !auto_check {
             logging!(debug, Type::System, "Silent update skipped: auto_check_update is false");
@@ -496,7 +505,7 @@ impl SilentUpdater {
             .await?;
 
         if let Err(e) = Self::write_cache(&bytes, &version) {
-            logging!(warn, Type::System, "Silent updater: failed to write cache: {e}");
+            logging!(warn, Type::System, "Silent updater: failed to write cache: {e:#}");
         }
 
         *self.pending_bytes.write() = Some(bytes);

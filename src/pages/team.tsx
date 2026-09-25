@@ -29,7 +29,6 @@ import {
   Switch,
   Typography,
 } from '@mui/material'
-import { open as openUrl } from '@tauri-apps/plugin-shell'
 import dayjs from 'dayjs'
 import { useCallback, useEffect, useState } from 'react'
 import { useNavigate } from 'react-router'
@@ -58,6 +57,7 @@ import {
 } from '@/services/cmds'
 import { errorDetail } from '@/services/notice-service'
 import { useQuery } from '@/services/query-client'
+import { openExternalUrl } from '@/utils/open-external-url'
 import parseTraffic from '@/utils/parse-traffic'
 
 const formatTraffic = (value: number) => parseTraffic(value).join(' ')
@@ -236,7 +236,7 @@ const TeamPage = () => {
 
   const openOfficialDownload = useCallback(async (url: string) => {
     try {
-      await openUrl(url)
+      await openExternalUrl(url)
     } catch (reason) {
       setError(`打开官方下载页面失败：${reasonText(reason)}`)
     }
@@ -252,10 +252,12 @@ const TeamPage = () => {
   const cloudflareOne =
     data?.cloudflareOne ?? data?.cloudflareOneClient ?? data?.cloudflare
   const cloudflareLocationMatch =
+    cloudflareOne?.warpEnabled === true &&
     typeof cloudflareOne?.locationMatch === 'boolean'
       ? cloudflareOne.locationMatch
       : undefined
   const cloudflareLocalLocationMatch =
+    cloudflareOne?.warpEnabled === true &&
     typeof cloudflareOne?.localLocationMatch === 'boolean'
       ? cloudflareOne.localLocationMatch
       : undefined
@@ -856,68 +858,87 @@ const TeamPage = () => {
                       {cloudflareOne.accountType || '未提供'}
                     </Typography>
                   )}
-                  {(cloudflareOne.exitIp ||
-                    cloudflareOne.exitCountry ||
-                    cloudflareOne.exitCity) && (
-                    <Typography>
-                      当前出口：{cloudflareOne.exitIp || '未知'} ·{' '}
-                      {[
-                        cloudflareOne.exitCountry,
-                        cloudflareOne.exitColo,
-                        cloudflareOne.exitRegion,
-                        cloudflareOne.exitCity,
-                      ]
+                  {cloudflareWarpEnabled === true &&
+                    (cloudflareOne.exitIp ||
+                      cloudflareOne.exitCountry ||
+                      cloudflareOne.exitCity) && (
+                      <Typography>
+                        WARP 出口：{cloudflareOne.exitIp || '未知'} ·{' '}
+                        {[
+                          cloudflareOne.exitCountry,
+                          cloudflareOne.exitColo,
+                          cloudflareOne.exitRegion,
+                          cloudflareOne.exitCity,
+                        ]
+                          .filter(Boolean)
+                          .join(' / ') || '位置未知'}
+                      </Typography>
+                    )}
+                  {cloudflareWarpEnabled !== true && cloudflareOne.probeIp && (
+                    <Typography variant="body2" color="text.secondary">
+                      普通探针出口（未验证 WARP）：{cloudflareOne.probeIp} ·{' '}
+                      {[cloudflareOne.probeCountry, cloudflareOne.probeColo]
                         .filter(Boolean)
                         .join(' / ') || '位置未知'}
+                    </Typography>
+                  )}
+                  {cloudflareOne.probeUrl && (
+                    <Typography
+                      variant="body2"
+                      color="text.secondary"
+                      sx={{ overflowWrap: 'anywhere' }}
+                    >
+                      探测地址：{cloudflareOne.probeUrl}
                     </Typography>
                   )}
                   {cloudflareWarpEnabled !== undefined && (
                     <Typography variant="body2" color="text.secondary">
                       Cloudflare 路由：
                       {cloudflareWarpEnabled
-                        ? 'WARP 已接管'
-                        : cloudflareWarpTunnelColo
-                          ? `探针未经过 WARP；隧道节点 ${cloudflareWarpTunnelColo}`
-                          : '当前探针未经过 WARP'}
+                        ? '已验证探针经过 WARP'
+                        : '当前探针未经过 WARP'}
+                    </Typography>
+                  )}
+                  {cloudflareWarpTunnelColo && (
+                    <Typography variant="body2" color="text.secondary">
+                      WARP 隧道接入节点：{cloudflareWarpTunnelColo}
                     </Typography>
                   )}
                   {cloudflareOne.clashTunLocation && (
                     <Typography variant="body2" color="text.secondary">
-                      Clash TUN 节点位置：{cloudflareOne.clashTunLocation}
+                      Clash 代理位置：{cloudflareOne.clashTunLocation}
                     </Typography>
                   )}
                   {cloudflareOne.localNetworkLocation && (
                     <Typography variant="body2" color="text.secondary">
-                      本机网络位置：{cloudflareOne.localNetworkLocation}
+                      系统默认路由位置：{cloudflareOne.localNetworkLocation}
                     </Typography>
                   )}
                 </Stack>
               </>
             )}
 
+            {cloudflareOne?.connected && cloudflareTraceBypassesWarp && (
+              <Alert severity="warning" sx={{ mt: 2 }}>
+                当前 Cloudflare 探针未经过 WARP，尚未确认 WARP
+                出口。隧道接入节点不代表实际出口，请检查 Cloudflare One Client
+                的分流规则后重新检测。
+              </Alert>
+            )}
             {cloudflareOne?.connected &&
-              cloudflareTraceBypassesWarp &&
-              !cloudflareWarpTunnelColo && (
-                <Alert severity="warning" sx={{ mt: 2 }}>
-                  当前 Cloudflare 探针未经过
-                  WARP，位置一致性暂无法有效判断。请检查 Cloudflare One Client
-                  的模式和路由规则后重新检测。
-                </Alert>
-              )}
-            {cloudflareOne?.connected &&
-              !cloudflareTraceBypassesWarp &&
+              cloudflareWarpEnabled === true &&
               !cloudflareHasLocationBaseline && (
                 <Alert severity="info" sx={{ mt: 2 }}>
-                  尚未采集连接前的位置基线。请先断开并重新连接 Cloudflare One
-                  Client，再点击“检测出口”。
+                  尚无未经过 WARP 的位置基线。全隧道模式下，请先断开并重新连接
+                  Cloudflare One Client，再点击“检测出口”。
                 </Alert>
               )}
             {cloudflareOne?.connected &&
-              !cloudflareTraceBypassesWarp &&
+              cloudflareWarpEnabled === true &&
               cloudflareHasLocationBaseline &&
               !cloudflareHasLocationComparison && (
                 <Alert severity="info" sx={{ mt: 2 }}>
-                  当前探针与连接前基线没有可比较的位置字段，暂不判定一致性。
+                  当前探针与基线的位置精度不足，暂不判定一致性。
                 </Alert>
               )}
 
@@ -1027,7 +1048,7 @@ const TeamPage = () => {
                   }
                 >
                   {cloudflareLocationVerified
-                    ? '出口节点位置校验通过（Clash TUN 或本机网络至少一项匹配）。'
+                    ? '出口节点位置校验通过（Clash 代理或系统默认路由至少一项匹配）。'
                     : '出口节点位置校验未通过，请检查 TUN、节点选择和 Cloudflare One Client 路由。'}
                 </Alert>
                 {cloudflareLocationMatch !== undefined && (
@@ -1048,10 +1069,10 @@ const TeamPage = () => {
                     }
                   >
                     {cloudflareLocationMatch
-                      ? 'Clash TUN 节点与 Cloudflare 出口位置一致。'
+                      ? 'Clash 代理与 Cloudflare 出口位置一致。'
                       : cloudflareLocationVerified
-                        ? 'Clash TUN 节点与 Cloudflare 出口位置不同，但另一条基线已匹配。'
-                        : 'Clash TUN 节点与 Cloudflare 出口位置不一致。'}
+                        ? 'Clash 代理与 Cloudflare 出口位置不同，但另一条基线已匹配。'
+                        : 'Clash 代理与 Cloudflare 出口位置不一致。'}
                   </Alert>
                 )}
                 {cloudflareLocalLocationMatch !== undefined && (
@@ -1072,10 +1093,10 @@ const TeamPage = () => {
                     }
                   >
                     {cloudflareLocalLocationMatch
-                      ? '本机网络与 Cloudflare 出口位置一致。'
+                      ? '系统默认路由与 Cloudflare 出口位置一致。'
                       : cloudflareLocationVerified
-                        ? '本机网络与 Cloudflare 出口位置不同，但另一条基线已匹配。'
-                        : '本机网络与 Cloudflare 出口位置不一致。'}
+                        ? '系统默认路由与 Cloudflare 出口位置不同，但另一条基线已匹配。'
+                        : '系统默认路由与 Cloudflare 出口位置不一致。'}
                   </Alert>
                 )}
               </Stack>

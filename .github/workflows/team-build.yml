@@ -94,7 +94,7 @@ jobs:
 
       - name: Install Rust Stable
         if: *selected
-        uses: dtolnay/rust-toolchain@1.95.0
+        uses: dtolnay/rust-toolchain@1.98.1
 
       - name: Rust Cache
         if: *selected
@@ -123,7 +123,7 @@ jobs:
         if: *selected
         uses: actions/setup-node@v7
         with:
-          node-version: '24.19.0'
+          node-version: '24.21.0'
           cache: 'pnpm'
 
       # Real deployment values stay out of git: set repository variables
@@ -195,7 +195,7 @@ jobs:
       - name: Add Rust Target
         if: *selected
         run: |
-          rustup target add ${{ matrix.target }} --toolchain 1.95.0 || rustup target add ${{ matrix.target }}
+          rustup target add ${{ matrix.target }} --toolchain 1.98.1 || rustup target add ${{ matrix.target }}
           rustup target list --installed
 
       # The merge file src-tauri/tauri.team.conf.json points the updater at
@@ -285,7 +285,7 @@ jobs:
       - name: Install Node
         uses: actions/setup-node@v7
         with:
-          node-version: '24.19.0'
+          node-version: '24.21.0'
 
       # The helper extracts each artifact archive and retries transient blob
       # failures, so the publish job receives the original installer names.
