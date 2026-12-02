@@ -1,3 +1,5 @@
+import { load } from 'js-yaml'
+
 interface ProbeEnvironment {
   SUBSCRIPTION_PROBE_URL?: string
   SUBSCRIPTION_PROBE_TOKEN?: string
@@ -5,6 +7,48 @@ interface ProbeEnvironment {
 
 const maxBytes = 10 * 1024 * 1024
 const encoder = new TextEncoder()
+
+function mapping(value: unknown): Record<string, unknown> {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : {}
+}
+
+export function summarizeSubscription(body: string) {
+  let profile: Record<string, unknown>
+  try {
+    const document = load(body, { maxAliases: 2_000, maxDepth: 40 })
+    if (!document || typeof document !== 'object' || Array.isArray(document)) return null
+    profile = mapping(document)
+  } catch {
+    return null
+  }
+
+  const nodes = (Array.isArray(profile.proxies) ? profile.proxies : [])
+    .map(mapping)
+    .flatMap(({ name, type }) =>
+      typeof name === 'string' && typeof type === 'string' ? [{ name, type }] : [],
+    )
+  const groups = (Array.isArray(profile['proxy-groups']) ? profile['proxy-groups'] : [])
+    .map(mapping)
+    .flatMap(({ name }) => typeof name === 'string' ? [name] : [])
+  return { nodes, groups, providerCount: Object.keys(mapping(profile['proxy-providers'])).length }
+}
+
+export function subscriptionFilename(encoded: string | null) {
+  if (!encoded || encoded.length > 3_060) return undefined
+  try {
+    const name = decodeURIComponent(encoded)
+    return name.length <= 255 && /^[^\\/]+\.ya?ml$/i.test(name) ? name : undefined
+  } catch {
+    return undefined
+  }
+}
+
+export function probeSettings(env: ProbeEnvironment) {
+  const { SUBSCRIPTION_PROBE_URL: endpoint, SUBSCRIPTION_PROBE_TOKEN: token } = env
+  if (endpoint?.startsWith('https://') && token) return { endpoint, token }
+}
 
 export async function subscriptionBody(request: Request) {
   if (
@@ -53,12 +97,14 @@ async function proof(token: string, subject: string, etag: string, expires: numb
   return { key, message }
 }
 
-export async function testSubscription(
-  env: ProbeEnvironment, body: string, subject: string, etag: string,
-) {
-  const { SUBSCRIPTION_PROBE_URL: endpoint, SUBSCRIPTION_PROBE_TOKEN: token } = env
-  if (!endpoint?.startsWith('https://') || !token)
+function requireProbe(env: ProbeEnvironment) {
+  const settings = probeSettings(env)
+  if (!settings)
     throw new Response('The Mihomo test service is not configured', { status: 503 })
+  return settings
+}
+
+async function runProbe({ endpoint, token }: ReturnType<typeof requireProbe>, body: string) {
 
   let response: Response
   try {
@@ -82,12 +128,23 @@ export async function testSubscription(
     throw new Response('Another node test is running. Try again shortly.', { status: 429 })
   if (!response.ok || !Array.isArray(result?.nodes) || !Array.isArray(result?.groups))
     throw new Response('Mihomo test service failed', { status: 502 })
+  return { nodes: result.nodes, groups: result.groups }
+}
 
+export function probeSubscription(env: ProbeEnvironment, body: string) {
+  return runProbe(requireProbe(env), body)
+}
+
+export async function testSubscription(
+  env: ProbeEnvironment, body: string, subject: string, etag: string,
+) {
+  const probe = requireProbe(env)
+  const result = await runProbe(probe, body)
   const expires = Date.now() + 30 * 60 * 1000
-  const { key, message } = await proof(token, subject, etag, expires)
+  const { key, message } = await proof(probe.token, subject, etag, expires)
   const signature = await crypto.subtle.sign('HMAC', key, message)
   const ticket = `${expires}.${btoa(String.fromCharCode(...new Uint8Array(signature)))}`
-  return { nodes: result.nodes, groups: result.groups, ticket }
+  return { ...result, ticket }
 }
 
 export async function hasTestReceipt(

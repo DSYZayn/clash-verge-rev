@@ -24,7 +24,8 @@
     }
   },
   "dependencies": {
-    "jose": "^6.1.0"
+    "jose": "^6.1.0",
+    "js-yaml": "5.4.2"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^4.20260426.1",
