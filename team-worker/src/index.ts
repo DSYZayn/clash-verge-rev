@@ -4,7 +4,10 @@ import schemaSql from '../migrations/0001_init.sql'
 import devicesSql from '../migrations/0002_devices.sql'
 import tailscaleSql from '../migrations/0003_tailscale.sql'
 import { ADMIN_HTML } from './admin'
-import { hasTestReceipt, subscriptionBody, testSubscription } from './subscription'
+import {
+  hasTestReceipt, probeSettings, probeSubscription, subscriptionBody,
+  subscriptionFilename, summarizeSubscription, testSubscription,
+} from './subscription'
 
 // D1 exec treats each input line as its own statement: a pretty-printed
 // multi-line CREATE TABLE fails with "incomplete input". Flatten each
@@ -76,6 +79,8 @@ interface UserRow {
 interface CachedResource {
   body: string
   etag: string
+  filename?: string
+  publishedAt?: string
   subscriptionUserinfo?: string
   contentDisposition?: string
 }
@@ -545,15 +550,43 @@ async function sha256Etag(body: string) {
   return `"${hex}"`
 }
 
+function readResource(env: Env) {
+  return env.RESOURCE_CACHE.get<CachedResource>(RESOURCE_CACHE_KEY, 'json')
+}
+
 async function getResource(env: Env): Promise<CachedResource> {
-  const cached = await env.RESOURCE_CACHE.get<CachedResource>(RESOURCE_CACHE_KEY, 'json')
+  const cached = await readResource(env)
   if (!cached) throw new Response('No team subscription has been published', { status: 503 })
   return cached
+}
+
+function describeSubscription(resource: CachedResource, env: Env) {
+  return {
+    etag: resource.etag,
+    filename: resource.filename,
+    publishedAt: resource.publishedAt,
+    profile: summarizeSubscription(resource.body),
+    probeConfigured: Boolean(probeSettings(env)),
+  }
 }
 
 async function handleAdminSubscription(request: Request, env: Env, identity: JWTPayload, user: UserRow) {
   await requireAdmin(identity, env)
   try {
+    if (request.method === 'GET') {
+      const current = await readResource(env)
+      return json({ active: current ? describeSubscription(current, env) : null })
+    }
+    const url = new URL(request.url)
+    if (url.pathname === '/v1/admin/resource/test-active') {
+      if (request.headers.get('origin') !== url.origin)
+        return json({ error: 'Test the active subscription from the admin page' }, 403)
+      const current = await getResource(env)
+      if (request.headers.get('if-match') !== current.etag)
+        return json({ error: 'The published configuration changed. Refresh and try again.' }, 409)
+      const result = await probeSubscription(env, current.body)
+      return json({ ...result, etag: current.etag, testedAt: new Date().toISOString() })
+    }
     const body = await subscriptionBody(request)
     const etag = await sha256Etag(body)
     if (request.method === 'POST') {
@@ -563,8 +596,14 @@ async function handleAdminSubscription(request: Request, env: Env, identity: JWT
     const ticket = request.headers.get('x-subscription-test-ticket') ?? ''
     if (!await hasTestReceipt(env, ticket, user.access_subject, etag))
       return json({ error: 'Test this file again before publishing' }, 409)
-    await env.RESOURCE_CACHE.put(RESOURCE_CACHE_KEY, JSON.stringify({ body, etag }))
-    return json({ ok: true, etag })
+    const resource = {
+      body,
+      etag,
+      filename: subscriptionFilename(request.headers.get('x-subscription-filename')),
+      publishedAt: new Date().toISOString(),
+    }
+    await env.RESOURCE_CACHE.put(RESOURCE_CACHE_KEY, JSON.stringify(resource))
+    return json({ ok: true, etag, active: describeSubscription(resource, env) })
   } catch (error) {
     if (error instanceof Response)
       return json({ error: await error.text() }, error.status)
@@ -1269,7 +1308,10 @@ async function handleRequest(
     return new Response(ADMIN_HTML, { headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'private, no-store' } })
   }
 
-  if (url.pathname === '/v1/admin/resource' && (request.method === 'POST' || request.method === 'PUT'))
+  if (
+    (url.pathname === '/v1/admin/resource' && ['GET', 'POST', 'PUT'].includes(request.method)) ||
+    (url.pathname === '/v1/admin/resource/test-active' && request.method === 'POST')
+  )
     return handleAdminSubscription(request, env, identity, user)
 
   if (url.pathname.startsWith('/v1/admin/users') || url.pathname.startsWith('/v1/admin/devices/'))
