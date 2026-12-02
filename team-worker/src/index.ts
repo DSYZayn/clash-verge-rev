@@ -101,11 +101,8 @@ function describeError(error: unknown, depth = 0): string {
 
 const normalizedIssuer = (teamDomain: string) => teamDomain.replace(/\/$/, '')
 
-// A freshly provisioned database (first deploy through a Git-connected build,
-// before migrations have ever run) has no tables yet. Run the idempotent
-// schema once per isolate so the Worker can self-heal; a failed attempt is
-// retried on the next request.
-let schemaInit: Promise<unknown> | undefined
+// D1 promises belong to the request that starts them. Cache only completion.
+let schemaReady = false
 
 async function healUsersTable(env: Env) {
   // Self-heal databases whose users table predates the current schema:
@@ -193,15 +190,11 @@ async function addColumnIfMissing(
   }
 }
 
-function ensureSchema(env: Env) {
-  schemaInit ??= (async () => {
-    await env.TEAM_DB.exec(schemaBatch)
-    await healUsersTable(env)
-  })().catch((error: unknown) => {
-    schemaInit = undefined
-    throw error
-  })
-  return schemaInit
+async function ensureSchema(env: Env) {
+  if (schemaReady) return
+  await env.TEAM_DB.exec(schemaBatch)
+  await healUsersTable(env)
+  schemaReady = true
 }
 
 const PLACEHOLDER_VALUE = /YOUR[-_]|REPLACE_|CHANGE[-_]?ME/i
