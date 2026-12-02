@@ -1,8 +1,10 @@
+import { SUBSCRIPTION_PANEL } from './admin-subscription'
+
 export const ADMIN_HTML = `<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Tailscale 管理</title>
+<title>团队管理</title>
 <style>body{font-family:system-ui,-apple-system,"Segoe UI",sans-serif;margin:0;background:#f6f7f9;color:#202124}main{max-width:1320px;margin:32px auto;padding:0 20px}h1{font-size:24px;margin:0 0 8px}.muted{color:#6b7280}.toolbar{display:flex;gap:8px;margin:24px 0 14px}.toolbar input{flex:1;padding:10px 12px;border:1px solid #d1d5db;border-radius:7px;font-size:15px}button,select{padding:8px 11px;border:1px solid #c7ccd4;border-radius:6px;background:#fff;cursor:pointer}button.primary{background:#2563eb;color:#fff;border-color:#2563eb}button.danger{color:#b91c1c;border-color:#fca5a5}button.danger:hover:not(:disabled){background:#fee2e2}button:disabled{cursor:not-allowed;opacity:.55}table{width:100%;border-collapse:collapse;background:#fff;border:1px solid #e5e7eb}th,td{text-align:left;padding:12px;border-bottom:1px solid #eef0f3;vertical-align:top}th{font-size:13px;color:#6b7280;background:#fafafa}.device,.key-detail{font-size:13px;margin:3px 0}.status{display:inline-block;padding:2px 7px;border-radius:99px;background:#e5e7eb;font-size:12px}.online{background:#dcfce7;color:#166534}.revoked{background:#fee2e2;color:#991b1b}.used{background:#dbeafe;color:#1d4ed8}.danger-btn{padding:1px 6px;font-size:11px;color:#dc2626;border:1px solid #fca5a5;border-radius:4px;background:#fff;cursor:pointer;margin-left:4px}.danger-btn:hover{background:#fee2e2}.message{margin:12px 0;color:#166534}.error{color:#b91c1c}</style></head>
-<body><main><h1>Tailscale 用户管理</h1><div class="muted">按邮箱或姓名搜索；权限变化会同步到已登记设备，未来新设备会使用新 Tag。</div>
+<body><main><h1>团队管理</h1>${SUBSCRIPTION_PANEL}<h2>Tailscale 用户管理</h2><div class="muted">按邮箱或姓名搜索；权限变化会同步到已登记设备，未来新设备会使用新 Tag。</div>
 <div class="toolbar"><input id="search" placeholder="搜索邮箱或姓名"><button class="primary" id="reload">刷新</button><button class="danger" id="clear-offline" disabled>清除离线设备</button></div><div id="message" class="message"></div>
 <table><thead><tr><th>用户</th><th>权限</th><th>最新密钥</th><th>Tailscale 设备</th><th>操作</th></tr></thead><tbody id="users"></tbody></table></main>
 <script>

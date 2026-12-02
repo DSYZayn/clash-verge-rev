@@ -5,7 +5,10 @@
 
 use crate::{
     config::{Config, PrfExtra, PrfItem, PrfOption, decrypt_data, encrypt_data, profiles},
-    core::{CoreManager, handle},
+    core::{
+        CoreManager, handle,
+        notify::{Refresh, announce},
+    },
     process::AsyncHandler,
     utils::{
         dirs,
@@ -27,7 +30,10 @@ use std::{
     net::IpAddr,
     path::{Path, PathBuf},
     process::Stdio,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        LazyLock,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
@@ -74,7 +80,7 @@ const WARP_CLI_TIMEOUT: Duration = Duration::from_secs(5);
 const TEAM_HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const TEAM_HTTP_TIMEOUT: Duration = Duration::from_secs(20);
 const TEAM_HTTP_RETRY_DELAYS: [Duration; 2] = [Duration::from_millis(250), Duration::from_secs(1)];
-static TEAM_HTTP_CLIENT: once_cell::sync::Lazy<reqwest::Client> = once_cell::sync::Lazy::new(|| {
+static TEAM_HTTP_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
     reqwest::Client::builder()
         .connect_timeout(TEAM_HTTP_CONNECT_TIMEOUT)
         .timeout(TEAM_HTTP_TIMEOUT)
@@ -95,23 +101,18 @@ static CLOUDFLARE_CONNECTION_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::
 static SESSION_WRITE_LOCK: Mutex<()> = Mutex::new(());
 static BACKGROUND_STARTED: AtomicBool = AtomicBool::new(false);
 /// Last non-WARP location observed through the explicit Clash proxy.
-static CLASH_TUN_LOCATION: once_cell::sync::Lazy<Mutex<Option<CloudflareTrace>>> =
-    once_cell::sync::Lazy::new(|| Mutex::new(None));
+static CLASH_TUN_LOCATION: LazyLock<Mutex<Option<CloudflareTrace>>> = LazyLock::new(|| Mutex::new(None));
 /// Last non-WARP system route. Disabling HTTP proxies does not bypass TUN.
-static LOCAL_NETWORK_LOCATION: once_cell::sync::Lazy<Mutex<Option<CloudflareTrace>>> =
-    once_cell::sync::Lazy::new(|| Mutex::new(None));
+static LOCAL_NETWORK_LOCATION: LazyLock<Mutex<Option<CloudflareTrace>>> = LazyLock::new(|| Mutex::new(None));
 /// Last explicit `tailscale netcheck` result requested by the UI. The probe
 /// takes several seconds, so it runs on demand only and is cached here; the
 /// periodic status path re-serves this value instead of probing again.
-static NETCHECK_CACHE: once_cell::sync::Lazy<Mutex<Option<(u64, TailscaleNetcheck)>>> =
-    once_cell::sync::Lazy::new(|| Mutex::new(None));
-static TAILSCALE_UPDATE_CACHE: once_cell::sync::Lazy<Mutex<Option<ClientUpdateStatus>>> =
-    once_cell::sync::Lazy::new(|| Mutex::new(None));
+static NETCHECK_CACHE: LazyLock<Mutex<Option<(u64, TailscaleNetcheck)>>> = LazyLock::new(|| Mutex::new(None));
+static TAILSCALE_UPDATE_CACHE: LazyLock<Mutex<Option<ClientUpdateStatus>>> = LazyLock::new(|| Mutex::new(None));
 /// Avoid duplicate Worker reconciles when a foreground refresh overlaps with
 /// the background status path.
 static TAILSCALE_RECONCILE_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
-static CLOUDFLARE_UPDATE_CACHE: once_cell::sync::Lazy<Mutex<Option<ClientUpdateStatus>>> =
-    once_cell::sync::Lazy::new(|| Mutex::new(None));
+static CLOUDFLARE_UPDATE_CACHE: LazyLock<Mutex<Option<ClientUpdateStatus>>> = LazyLock::new(|| Mutex::new(None));
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct TeamConfig {
@@ -2665,7 +2666,7 @@ pub async fn logout() -> Result<()> {
         }
         // Deleting a non-current profile emits no frontend event; push the
         // refresh explicitly so the subscription list drops the entry at once.
-        handle::Handle::refresh_profiles();
+        announce(Refresh::Profiles);
     }
     clear_session()?;
     Ok(())
@@ -2823,7 +2824,7 @@ pub async fn sync_managed_profile() -> Result<TeamStatus> {
     if is_current {
         refresh_managed_profile_runtime().await;
     }
-    handle::Handle::refresh_profiles();
+    announce(Refresh::Profiles);
     status().await
 }
 

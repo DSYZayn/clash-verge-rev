@@ -4,6 +4,7 @@ import schemaSql from '../migrations/0001_init.sql'
 import devicesSql from '../migrations/0002_devices.sql'
 import tailscaleSql from '../migrations/0003_tailscale.sql'
 import { ADMIN_HTML } from './admin'
+import { hasTestReceipt, subscriptionBody, testSubscription } from './subscription'
 
 // D1 exec treats each input line as its own statement: a pretty-printed
 // multi-line CREATE TABLE fails with "incomplete input". Flatten each
@@ -25,9 +26,8 @@ interface Env {
   TEAM_DOMAIN: string
   ACCESS_AUD: string
   DEFAULT_TEAM_NAME?: string
-  CACHE_TTL_SECONDS?: string
-  UPSTREAM_SUBSCRIPTION_URL?: string
-  ADMIN_API_TOKEN?: string
+  SUBSCRIPTION_PROBE_URL?: string
+  SUBSCRIPTION_PROBE_TOKEN?: string
   TAILSCALE_TAILNET?: string
   TAILSCALE_OAUTH_CLIENT_ID?: string
   TAILSCALE_OAUTH_CLIENT_SECRET?: string
@@ -206,8 +206,7 @@ function ensureSchema(env: Env) {
 
 const PLACEHOLDER_VALUE = /YOUR[-_]|REPLACE_|CHANGE[-_]?ME/i
 
-// Single KV slot for the managed profile. Admin pushes (PUT /v1/admin/resource)
-// store without expiry; direct upstream fetches populate it with a TTL.
+// Existing subscribers continue to read the same KV slot.
 const RESOURCE_CACHE_KEY = 'managed-profile:v1'
 
 async function authenticate(request: Request, env: Env): Promise<JWTPayload> {
@@ -553,113 +552,31 @@ async function sha256Etag(body: string) {
   return `"${hex}"`
 }
 
-// The managed profile is served from KV. Admin pushes are the primary path for
-// upstreams whose WAF blocks datacenter egress; a direct upstream fetch is the
-// fallback when nothing has been pushed yet.
 async function getResource(env: Env): Promise<CachedResource> {
-  const cached = await env.RESOURCE_CACHE.get<CachedResource>(
-    RESOURCE_CACHE_KEY,
-    'json',
-  )
-  if (cached) return cached
-  return fetchResource(env)
+  const cached = await env.RESOURCE_CACHE.get<CachedResource>(RESOURCE_CACHE_KEY, 'json')
+  if (!cached) throw new Response('No team subscription has been published', { status: 503 })
+  return cached
 }
 
-async function putResource(
-  env: Env,
-  body: string,
-  subscriptionUserinfo?: string,
-  contentDisposition?: string,
-) {
-  const resource: CachedResource = {
-    body,
-    etag: await sha256Etag(body),
-    subscriptionUserinfo,
-    contentDisposition,
-  }
-  // No expiration: a pushed resource is served until the next push replaces
-  // it, so a stalled uploader never breaks clients.
-  await env.RESOURCE_CACHE.put(RESOURCE_CACHE_KEY, JSON.stringify(resource))
-  return resource
-}
-
-// Machine-to-machine ingestion for the managed profile, authenticated with a
-// dedicated admin secret rather than an Access identity. Typically called by
-// a scheduled uploader running on a residential-IP machine.
-async function handleAdminResourcePut(request: Request, env: Env) {
-  if (!env.ADMIN_API_TOKEN)
-    return json({ error: 'Admin endpoint is not configured' }, 503)
-  if (request.headers.get('authorization') !== `Bearer ${env.ADMIN_API_TOKEN}`)
-    return json({ error: 'Invalid admin token' }, 401)
-  const body = await request.text()
-  if (!body || body.length > 10 * 1024 * 1024)
-    return json({ error: 'Body is empty or exceeds the 10 MiB limit' }, 400)
-  const resource = await putResource(
-    env,
-    body,
-    request.headers.get('x-subscription-userinfo') ?? undefined,
-    request.headers.get('x-content-disposition') ?? undefined,
-  )
-  console.log(`admin resource pushed: ${body.length} bytes, etag: ${resource.etag}`)
-  return json({ ok: true, bytes: body.length, etag: resource.etag })
-}
-
-async function fetchResource(env: Env): Promise<CachedResource> {
-  if (!env.UPSTREAM_SUBSCRIPTION_URL) {
-    throw new Response('UPSTREAM_SUBSCRIPTION_URL is not configured', {
-      status: 503,
-    })
-  }
-  let upstreamHost = '(unknown)'
-  let response: Response
+async function handleAdminSubscription(request: Request, env: Env, identity: JWTPayload, user: UserRow) {
+  await requireAdmin(identity, env)
   try {
-    upstreamHost = new URL(env.UPSTREAM_SUBSCRIPTION_URL).host
-    response = await fetch(env.UPSTREAM_SUBSCRIPTION_URL, {
-      redirect: 'follow',
-      // Never let the edge cache a subscription response.
-      cf: { cacheTtl: 0 },
-      // Some subscription panels only serve YAML to a recognizable client UA.
-      headers: { 'user-agent': 'clash-verge/v2.4.3' },
-    })
+    const body = await subscriptionBody(request)
+    const etag = await sha256Etag(body)
+    if (request.method === 'POST') {
+      const preview = await testSubscription(env, body, user.access_subject, etag)
+      return Response.json(preview, { headers: { 'cache-control': 'no-store' } })
+    }
+    const ticket = request.headers.get('x-subscription-test-ticket') ?? ''
+    if (!await hasTestReceipt(env, ticket, user.access_subject, etag))
+      return json({ error: 'Test this file again before publishing' }, 409)
+    await env.RESOURCE_CACHE.put(RESOURCE_CACHE_KEY, JSON.stringify({ body, etag }))
+    return json({ ok: true, etag })
   } catch (error) {
-    // Never log the full upstream URL: it embeds a secret token.
-    console.error('upstream fetch error:', describeError(error), `host: ${upstreamHost}`)
-    throw new Response('Upstream resource is unreachable', { status: 502 })
+    if (error instanceof Response)
+      return json({ error: await error.text() }, error.status)
+    throw error
   }
-  if (!response.ok) {
-    // The error page identifies the blocker: a Cloudflare WAF challenge
-    // (Error 1020) reads differently from a panel-generated token error.
-    const snippet = (await response.text().catch(() => '')).slice(0, 300)
-    console.error(
-      `upstream fetch failed: ${response.status} ${response.statusText}, host: ${upstreamHost}, server: ${response.headers.get('server') ?? '(none)'}, cf-ray: ${response.headers.get('cf-ray') ?? '(none)'}, body: ${snippet}`,
-    )
-    throw new Response('Upstream resource is unavailable', { status: 502 })
-  }
-
-  const body = await response.text()
-  if (body.length > 10 * 1024 * 1024) {
-    console.error(
-      `upstream resource too large: ${body.length} bytes, host: ${upstreamHost}`,
-    )
-    throw new Response('Upstream resource exceeds the 10 MiB limit', {
-      status: 502,
-    })
-  }
-  console.log(
-    `upstream fetched: ${response.status}, ${body.length} bytes, host: ${upstreamHost}`,
-  )
-  const resource: CachedResource = {
-    body,
-    etag: await sha256Etag(body),
-    subscriptionUserinfo:
-      response.headers.get('subscription-userinfo') ?? undefined,
-    contentDisposition:
-      response.headers.get('content-disposition') ?? undefined,
-  }
-  await env.RESOURCE_CACHE.put(RESOURCE_CACHE_KEY, JSON.stringify(resource), {
-    expirationTtl: Math.max(60, Number(env.CACHE_TTL_SECONDS) || 300),
-  })
-  return resource
 }
 
 async function audit(env: Env, user: UserRow, eventType: string) {
@@ -1326,12 +1243,6 @@ async function handleRequest(
       503,
     )
 
-  // Machine-to-machine resource pushes use only ADMIN_API_TOKEN. Keep this
-  // branch ahead of Access authentication so the token is never parsed as a
-  // Cloudflare Access JWT and does not require an Access identity or D1 user.
-  if (request.method === 'PUT' && url.pathname === '/v1/admin/resource')
-    return handleAdminResourcePut(request, env)
-
   const bearer = request.headers.get('authorization')
   const assertion =
     request.headers.get('cf-access-jwt-assertion') ??
@@ -1364,6 +1275,9 @@ async function handleRequest(
     await requireAdmin(identity, env)
     return new Response(ADMIN_HTML, { headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'private, no-store' } })
   }
+
+  if (url.pathname === '/v1/admin/resource' && (request.method === 'POST' || request.method === 'PUT'))
+    return handleAdminSubscription(request, env, identity, user)
 
   if (url.pathname.startsWith('/v1/admin/users') || url.pathname.startsWith('/v1/admin/devices/'))
     return handleAdminUsers(request, env, identity, user)

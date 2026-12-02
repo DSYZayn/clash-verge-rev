@@ -1,0 +1,7 @@
+{
+  "name": "team-subscription-probe",
+  "private": true,
+  "dependencies": {
+    "js-yaml": "5.4.2"
+  }
+}
