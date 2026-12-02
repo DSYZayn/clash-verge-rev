@@ -155,7 +155,7 @@ gh variable set WORKER_CUSTOM_DOMAIN --env team-production -R DSYZayn/clash-verg
    - Root directory：`team-worker`
    - Build command：`npm ci`
    - Deploy command：`npm run deploy`（非生产分支用 `npm run deploy:preview`）
-   - Build variables：`SKIP_DEPENDENCY_INSTALL=1`（必须，原因见常见故障）
+   - 可选的 Build Variable 为 `SKIP_DEPENDENCY_INSTALL=1`，可跳过重复安装
    - Production branch：你的集成分支
 3. 可选：Build watch paths 的 include 设为 `team-worker/*`，避免客户端代码
    提交触发 Worker 重建。
@@ -289,11 +289,9 @@ Worker 和 Access 验证通过后，打开 **Actions > Team Edition Build > Run 
   没有设为 `team-worker`。
 - Workers Builds 在安装工具阶段失败：Worker 使用构建镜像自带的 Node.js。
   检查 Build Variables 中的 `NODE_VERSION` 是否仍指向旧版本。
-- Workers Builds 日志出现 `pnpm install --frozen-lockfile` 且失败或极慢：
-  Cloudflare 的自动依赖安装固定发生在仓库根目录（与 Root directory 无关），会
-  拉起整个桌面端的 pnpm 依赖树。在 **Settings → Build → Build variables and
-  secrets** 加 `SKIP_DEPENDENCY_INSTALL=1` 跳过它；`team-worker` 的依赖由
-  Build command 里的 `npm ci` 负责。
+- Workers Builds 报 `ERR_PNPM_NO_LOCKFILE` 时，确认 Root directory 设为
+  `team-worker`，并确认该目录包含 `pnpm-lock.yaml`。更新 Worker 的
+  `package-lock.json` 后，在此目录执行 `pnpm import` 同步锁文件。
 - Workers Builds 部署日志报 D1/KV 权限错误：在 Dashboard 手工创建同名资源后重新
   触发构建，或改用 4b 的 Action 路径。
 - 客户端代码的 push 也触发 Worker 重建：把 Build watch paths 的 include 设为

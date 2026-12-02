@@ -30,13 +30,12 @@ Clash 配置发给桌面端。管理员在 `/admin` 上传并发布本地 YAML�
    | Build command | `npm ci` |
    | Deploy command（生产分支） | `npm run deploy` |
    | Deploy command（非生产分支） | `npm run deploy:preview` |
-   | Build variables | `SKIP_DEPENDENCY_INSTALL=1` |
+   | Build variables (optional) | `SKIP_DEPENDENCY_INSTALL=1` |
    | Production branch | 你的集成分支（如 `main`） |
 
-   `SKIP_DEPENDENCY_INSTALL=1` 必须设置：Cloudflare 的自动依赖安装固定发生在
-   **仓库根目录**（与 Root directory 无关），会用根项目的 pnpm 安装整个桌面端
-   依赖树。跳过它之后，`team-worker` 的依赖由 Build command 里的 `npm ci`
-   自行负责。
+   Cloudflare 可能根据桌面端的配置选择 pnpm，在 `team-worker` 内自动安装依赖。
+   此目录的 `pnpm-lock.yaml` 由 `pnpm import` 从 `package-lock.json` 生成。
+   可设置 `SKIP_DEPENDENCY_INSTALL=1` 跳过重复安装，由 Build command 执行 `npm ci`。
 3. 建议在 **Settings → Build → Build watch paths** 把 include 设为
    `team-worker/*`，这样客户端代码的提交不会触发 Worker 重建。
 4. 之后每次向生产分支 push 都会自动构建部署。首次部署时
