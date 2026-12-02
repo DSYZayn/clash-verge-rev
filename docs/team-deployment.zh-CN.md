@@ -287,10 +287,8 @@ Worker 和 Access 验证通过后，打开 **Actions > Team Edition Build > Run 
   `TEAM_API_BASE_URL` 都未在 `team-production` Environment 中设置。
 - Workers Builds 构建失败、日志提示找不到 Wrangler 配置或依赖：Root directory
   没有设为 `team-worker`。
-- Workers Builds 报 `No preset version installed for command pnpm`：仓库根目录
-  `.tool-versions` 钉住了构建镜像未预装的 Node 版本。仓库已改为
-  `nodejs 24.18.0`（镜像预装 22.23.2 / 24.18.0）；若 Cloudflare 以后更新镜像
-  预装版本，需要同步调整这个文件。
+- Workers Builds 在安装工具阶段失败：Worker 使用构建镜像自带的 Node.js。
+  检查 Build Variables 中的 `NODE_VERSION` 是否仍指向旧版本。
 - Workers Builds 日志出现 `pnpm install --frozen-lockfile` 且失败或极慢：
   Cloudflare 的自动依赖安装固定发生在仓库根目录（与 Root directory 无关），会
   拉起整个桌面端的 pnpm 依赖树。在 **Settings → Build → Build variables and
