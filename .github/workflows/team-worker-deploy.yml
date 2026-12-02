@@ -8,11 +8,6 @@ on:
         required: false
         type: boolean
         default: true
-      sync_upstream_secret:
-        description: 'Copy UPSTREAM_SUBSCRIPTION_URL from GitHub Secret to Worker Secret'
-        required: false
-        type: boolean
-        default: true
 
 permissions:
   contents: read
@@ -57,16 +52,12 @@ jobs:
         shell: bash
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          UPSTREAM_SUBSCRIPTION_URL: ${{ secrets.UPSTREAM_SUBSCRIPTION_URL }}
         run: |
           set -euo pipefail
           test -n "$CLOUDFLARE_API_TOKEN" || { echo 'Missing team-production secret: CLOUDFLARE_API_TOKEN'; exit 1; }
           test -n "$CLOUDFLARE_ACCOUNT_ID" || { echo 'Missing team-production variable: CLOUDFLARE_ACCOUNT_ID'; exit 1; }
           test -n "$WORKER_CUSTOM_DOMAIN" || { echo 'Missing team-production variable: WORKER_CUSTOM_DOMAIN'; exit 1; }
           [[ "$WORKER_CUSTOM_DOMAIN" != *YOUR_* && "$WORKER_CUSTOM_DOMAIN" != *REPLACE_* ]] || { echo 'WORKER_CUSTOM_DOMAIN is still a placeholder'; exit 1; }
-          if [[ '${{ inputs.sync_upstream_secret }}' == 'true' ]]; then
-            test -n "$UPSTREAM_SUBSCRIPTION_URL" || { echo 'Missing team-production secret: UPSTREAM_SUBSCRIPTION_URL'; exit 1; }
-          fi
 
       - name: Generate production Wrangler config
         run: npm run config:prepare
@@ -85,14 +76,6 @@ jobs:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
         run: npx wrangler deploy --config wrangler.generated.toml
 
-      - name: Update upstream subscription secret
-        if: inputs.sync_upstream_secret
-        shell: bash
-        env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          UPSTREAM_SUBSCRIPTION_URL: ${{ secrets.UPSTREAM_SUBSCRIPTION_URL }}
-        run: printf '%s' "$UPSTREAM_SUBSCRIPTION_URL" | npx wrangler secret put UPSTREAM_SUBSCRIPTION_URL --config wrangler.generated.toml
-
       - name: Deployment summary
         shell: bash
         run: |
@@ -102,5 +85,4 @@ jobs:
             echo "- Worker: ${WORKER_NAME:-clash-verge-rev}"
             echo "- API origin: ${WORKER_CUSTOM_DOMAIN:-workers.dev URL from the deploy log}"
             echo "- D1 migrations: ${{ inputs.apply_migrations }}"
-            echo "- Upstream secret synchronized: ${{ inputs.sync_upstream_secret }}"
           } >> "$GITHUB_STEP_SUMMARY"

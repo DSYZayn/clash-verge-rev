@@ -5,8 +5,7 @@ Managed OAuth + PKCE 打开系统浏览器，用户继续使用现有的 Casdoor
 Cloudflare 给桌面端返回不透明 access token，并在 API 请求到达 Worker 前将其解析成
 `Cf-Access-Jwt-Assertion`。Worker 验证该 JWT 后，再用 D1 做第二层用户授权。
 
-真实订阅 URL 只保存在 Cloudflare Worker Secret 中。GitHub 构建产物只包含团队 API
-域名，不包含上游订阅 URL。
+团队管理员在 `/admin` 上传本地 Clash YAML，校验和测速后发布到 KV。
 
 ## 需要提前准备
 
@@ -15,7 +14,7 @@ Cloudflare 给桌面端返回不透明 access token，并在 API 请求到达 Wo
 2. Cloudflare Zero Trust team domain，例如
    `https://your-team.cloudflareaccess.com`。
 3. 现有 Casdoor 身份源，以及准备允许登录的邮箱或用户组。
-4. 真实订阅 URL。它只会写入 GitHub Environment Secret 和 Cloudflare Worker Secret。
+4. 本地 Clash `.yml` 或 `.yaml` 文件，以及可部署 Mihomo 测速服务的主机。
 5. 一个 Cloudflare API Token。建议只授权目标账户和目标 Zone，并至少授予：
    Workers Scripts Edit、Workers KV Storage Edit、D1 Edit，以及目标 Zone 的
    Workers Routes Edit。若自定义域名创建时报权限错误，再为该 Zone 增加 DNS Edit。
@@ -42,7 +41,7 @@ npx wrangler kv namespace create RESOURCE_CACHE --preview
 保存命令输出中的 Cloudflare Account ID、D1 database ID、KV namespace ID 和
 preview ID。也可以在 Cloudflare Dashboard 中创建同名资源。
 
-不要把这些真实 ID 或真实订阅 URL写回仓库中的 `wrangler.toml`；生产 Action 会从
+不要把这些真实 ID 写回仓库中的 `wrangler.toml`；生产 Action 会从
 GitHub Environment 生成临时配置文件。
 
 ## 2. 配置 Cloudflare Access
@@ -74,11 +73,10 @@ GitHub Environment 生成临时配置文件。
   `TEAM_API_BASE_URL`）和可选的 `TEAM_*` 变量。
 - **Deploy Team Worker（Worker 兜底部署）**：只有不使用 Workers Builds 时才需要，
   依赖 `CLOUDFLARE_ACCOUNT_ID`、`TEAM_DOMAIN`、`ACCESS_AUD`、
-  `D1_DATABASE_ID`、`KV_NAMESPACE_ID` 变量和 `CLOUDFLARE_API_TOKEN`、
-  `UPSTREAM_SUBSCRIPTION_URL` Secrets。
+  `D1_DATABASE_ID`、`KV_NAMESPACE_ID` 变量和 `CLOUDFLARE_API_TOKEN` Secret。
 
 推荐路径（Workers Builds）下，`TEAM_DOMAIN`/`ACCESS_AUD`/
-`UPSTREAM_SUBSCRIPTION_URL` 都在 Cloudflare Dashboard 的 Worker 变量里管理，
+测速服务配置都在 Cloudflare Dashboard 的 Worker 变量里管理，
 D1/KV 自动创建，因此 GitHub 侧最少只需填 `WORKER_CUSTOM_DOMAIN`（客户端构建
 用）。
 
@@ -121,11 +119,10 @@ Environment 中精简。需要启用兜底路径时按此重建：
 | `D1_DATABASE_NAME` | `clash-verge-team` |
 | `WORKER_NAME` | `clash-verge-rev`（必须与 wrangler.toml 的 name 一致） |
 | `DEFAULT_TEAM_NAME` | 可选；代码内置默认值，dashboard 同名变量优先生效 |
-| `CACHE_TTL_SECONDS` | 可选；默认 `300` |
 | `TEAM_DOMAIN` / `ACCESS_AUD` | 不填则保留 dashboard 中管理的值（keep_vars） |
 
-以及 Secrets：`CLOUDFLARE_API_TOKEN`（最小权限 API Token）、
-`UPSTREAM_SUBSCRIPTION_URL`（真实订阅 URL，Action 会同步为 Worker Secret）。
+Secret 使用最小权限的 `CLOUDFLARE_API_TOKEN`。
+
 
 可以用已登录的 GitHub CLI 写入客户端构建必需的变量：
 
@@ -167,12 +164,11 @@ gh variable set WORKER_CUSTOM_DOMAIN --env team-production -R DSYZayn/clash-verg
 5. 在 Worker 的 **Settings → Variables and Secrets** 添加：
    - `TEAM_DOMAIN`（Text）：Access 团队域名，如 `https://your-team.cloudflareaccess.com`
    - `ACCESS_AUD`（Text）：Access 应用的 Application Audience (AUD) tag
-   - `UPSTREAM_SUBSCRIPTION_URL`（Secret，可选）：真实订阅 URL；若上游 WAF 拦截机房出口（直连 403）可不填，改用 4c 推送模式
-   - 可选：`DEFAULT_TEAM_NAME`（Text，团队显示名）、`CACHE_TTL_SECONDS`（Text，缓存秒数）
+   - `SUBSCRIPTION_PROBE_URL` 和 `SUBSCRIPTION_PROBE_TOKEN`，见 4c
+   - 可选：`DEFAULT_TEAM_NAME`（Text，团队显示名）、
    - 管理员邮箱：配置 `ADMIN_EMAIL`；如需多人管理，可继续保留该变量并增加
      `ADMIN_EMAIL_1`、`ADMIN_EMAIL_2` 等编号变量（匹配不区分大小写）。未配置任何
      管理员邮箱时，`/admin` 与 `/v1/admin/*` 会停用。
-   - 可选（推送模式）：`ADMIN_API_TOKEN`（Secret，长随机串），见 4c
 
    保存后立即生效；wrangler.toml 启用了 `keep_vars`，之后每次重新部署都会
    保留这里的最新值。
@@ -186,113 +182,40 @@ gh variable set WORKER_CUSTOM_DOMAIN --env team-production -R DSYZayn/clash-verg
 **Actions > Deploy Team Worker > Run workflow**：
 
 - 首次部署保持 `apply_migrations=true`。
-- 保持 `sync_upstream_secret=true`，Action 会通过标准输入把 GitHub Secret 同步到
-  Cloudflare Worker Secret，日志不会输出真实 URL。
 
 Action 会依次校验参数、生成 `wrangler.generated.toml`、执行 D1 migration、部署
-Worker、更新上游订阅 Secret，并为 `WORKER_CUSTOM_DOMAIN` 绑定 Worker Custom
+Worker，并为 `WORKER_CUSTOM_DOMAIN` 绑定 Worker Custom
 Domain。生成文件已被 `.gitignore` 排除。
 
 生产 Action 要求 `WORKER_CUSTOM_DOMAIN` 已填写；这样不会误把客户端配置指向临时的
 `workers.dev` 地址。若只是本地开发，可省略该值，生成器会使用 `workers_dev` 模式。
 
 部署后，在未登录状态访问 API 域名应该由 Access 返回 `401` 和
-`WWW-Authenticate`/OAuth resource metadata，而不是返回 YAML 或上游 URL。若直接
+`WWW-Authenticate`/OAuth resource metadata。若直接
 得到 Worker 内容，说明该域名尚未受到正确的 Access 应用保护。
 
-### 4c. 上游被 WAF 拦截时：推送模式（绕过机房出口）
+### 4c. 上传、校验并发布团队订阅
 
-部分机场的 Cloudflare 安全规则会拦截机房出口请求：Worker 直连上游得到 403
-（日志里 `upstream fetch failed: 403`，响应体是 "Attention Required" 拦截页）。
-Worker 子请求的 TLS/H2 指纹由 workerd 决定，代码层面无法伪装——sublink-worker
-等订阅转换项目用的也只是普通 `fetch` + UA，遇到这类规则同样会被拦。解决思路是
-把"拉取"搬到非机房网络，再把结果推送给 Worker；客户端始终只访问 Worker，
-完全无感知。
+1. 在一台可访问团队代理节点的主机上部署仓库的 Mihomo 测速服务。从仓库根目录构建镜像。
 
-**先确诊，再启用**：在已登录浏览器打开
-`https://clash-sub.example.com/debug/upstream`，返回 `ok: false` 且
-`bodySnippet` 是 Cloudflare 拦截页即确诊（该探针同时返回 `urlCheck`，含路径长度
-与查询参数名列表，用于确认 Secret 里存的是完整订阅链接而非只有域名）。若
-`ok: true` 则说明上游已放行 Worker，无需推送模式。
-
-#### 方案 A：GitHub Actions + 住宅网络 self-hosted runner（推荐）
-
-工作流 `.github/workflows/team-resource-push.yml` 已随仓库提供：住宅网络机器
-上的 self-hosted runner 每 30 分钟拉取上游并 PUT 到 Worker。自托管 runner
-**不消耗 Actions 付费分钟数**，账户额度或账单问题不影响这条链路。
-
-1. 准备一台住宅网络里的机器（普通家用 PC 即可，不需要常开：离线期间定时
-   任务会在 GitHub 排队，机器上线后自动补跑；KV 中保存的旧配置不受影响）。
-2. 在该机器上注册 runner：仓库 → Settings → Actions → Runners →
-   New self-hosted runner，按页面指引下载，配置时务必加上 `residential`
-   标签（工作流按此标签选 runner）：
-   - Windows（管理员 PowerShell，注册为开机自启服务）：
-
-     ```powershell
-     .\config.cmd --unattended --url https://github.com/<你的账户>/clash-verge-rev `
-       --token <页面提供的注册token> --labels residential --runasservice `
-       --windowslogonaccount "NT AUTHORITY\NETWORK SERVICE"
-     ```
-
-   - Linux：
-
-     ```bash
-     ./config.sh --url https://github.com/<你的账户>/clash-verge-rev \
-       --token <注册token> --labels residential --unattended
-     sudo ./svc.sh install runner && sudo ./svc.sh start
-     ```
-
-   私有仓库使用 self-hosted runner 是安全的；公共仓库切勿这么做（fork PR
-   可在 runner 上执行任意代码）。
-3. 在 GitHub 仓库 → Settings → Environments → `team-production` 确认
-   Secrets：
-   - `UPSTREAM_SUBSCRIPTION_URL`：真实订阅链接（已配置）
-   - `ADMIN_API_TOKEN`：与 Worker 端 Secret 相同的长随机串（已配置）
-   - `WORKER_ADMIN_URL`：推送地址（已配置为
-     `https://clash-sub.example.com/v1/admin/resource`）
-   - `CF_ACCESS_CLIENT_ID` / `CF_ACCESS_CLIENT_SECRET`：Access service
-     token（见下一步；推送地址走 Access 保护的域名时必须）
-4. 自定义域名整体在 Access 保护之下（实测无凭证 PUT 直接被 Access 以 401
-   拦截，请求到不了 Worker），机器调用需要 service token：Zero Trust →
-   Access controls → Service auth → Service tokens → 创建，得到 Client ID
-   和 Client Secret；然后在保护该域名的 Access 应用的 Policies 中添加一条
-   **Service Auth** 策略，Include 选择刚创建的 service token。两个值填入
-   上一步的 GitHub Secrets。这样推送链路有 Access service token 与
-   `ADMIN_API_TOKEN` 双层防护。
-   （备选：若账户未对 `*.workers.dev` 启用 Access，可把 `WORKER_ADMIN_URL`
-   改为 `https://clash-verge-rev.<子域>.workers.dev/v1/admin/resource`，
-   此时无需 service token，仅由 `ADMIN_API_TOKEN` 守门。但注意 workers.dev
-   整体被 GFW DNS 污染（实测 `clash-verge-rev.<your-subdomain>.workers.dev`
-   解析到 31.13.94.10 这类伪造地址，TCP 连接直接失败），大陆住宅网络的
-   runner 无法直连——这种网络环境下只能用上面的自定义域名方案。）
-5. 在 Cloudflare Worker 的 Variables and Secrets 添加 Secret
-   `ADMIN_API_TOKEN`（与 GitHub 侧相同的值）。
-6. `workflow_dispatch` 与 `schedule` 只在**默认分支**（`dev`）上的工作流文件
-   生效；该文件已合并到 dev。可在 Actions → Team Resource Push →
-   Run workflow 手动跑一次验证：日志显示 `upstream HTTP status: 200` 且 PUT
-   返回 `{"ok":true,...}` 即成功，客户端随后同步即可用。
-
-#### 方案 B：住宅 IP 机器定时推送
-
-1. 在 Worker 的 Variables and Secrets 添加 Secret：`ADMIN_API_TOKEN`（长随机串）。
-2. 复制 `team-worker/scripts/push-resource.config.example.json` 为
-   `push-resource.config.json`（已被 git 忽略），填入：
-   - `subscription_url`：真实订阅链接（只存在这台机器上）
-   - `worker_base_url`：Worker 的 workers.dev 地址（形如
-     `https://clash-verge-rev.<子域>.workers.dev`，Worker 概览页可见）。
-     workers.dev 入口不经 Access，由 `ADMIN_API_TOKEN` 自身鉴权
-   - `admin_token`：与 Worker Secret 相同的值
-3. 手动跑一次确认：`powershell -File team-worker/scripts/push-resource.ps1`，
-   输出 `pushed ... bytes` 即成功，客户端随后同步即可用。
-4. 注册定时任务（每 30 分钟推送一次）：
-
-   ```powershell
-   schtasks /Create /TN "ClashVergeTeamResourcePush" /SC MINUTE /MO 30 /F `
-     /TR "powershell -NoProfile -ExecutionPolicy Bypass -File \"$PWD\team-worker\scripts\push-resource.ps1\""
+   ```sh
+   docker build -t team-subscription-probe team-worker/probe
+   docker run -d --name team-subscription-probe --restart unless-stopped \
+     -p 127.0.0.1:8080:8080 --env-file /path/to/team-probe.env team-subscription-probe
    ```
 
-推送内容在 KV 中长期保存（无 TTL），推送失败不影响客户端继续使用旧配置。
-`UPSTREAM_SUBSCRIPTION_URL` 在推送链路验证通过后，建议从 Worker Secrets 中删除（缩小敏感面）：删除后即使 KV 意外清空，`/v1/desktop/profile` 也只会短暂返回 503，下一次定时推送即自动恢复。
+   环境文件填写 `SUBSCRIPTION_PROBE_TOKEN`（独立的长随机令牌）和
+   `PROBE_NODE_HOSTS`（用逗号分隔的团队节点主机名或 IP）。通过 HTTPS 反向代理或
+   Cloudflare Tunnel 将 `/test` 转发给该服务。将服务放在独立的网络环境里，只允许访问批准的节点和基础设施。
+2. 在 Worker 的 **Settings → Variables and Secrets** 设置 `SUBSCRIPTION_PROBE_URL`
+   为完整的 HTTPS `/test` 地址，并设置同值的 `SUBSCRIPTION_PROBE_TOKEN` Secret。
+   `ADMIN_EMAIL` 或 `ADMIN_EMAIL_1` 等变量授权管理员访问。
+3. 打开团队 API 域名下的 `/admin`，在「团队订阅」选择本地 .yml 或 .yaml。
+   页面解析 YAML，用 Mihomo 校验内嵌节点和代理组，然后通过每个节点请求固定的 HTTPS
+   地址并显示延迟。当前最多接收 120 个内嵌节点，请先导出远程 proxy providers 的节点。
+4. 确认预览后点击「发布给团队」。校验和测速阶段不会改动现网版本。发布后客户端按原有同步周期读取 YAML。
+   旧的 `Team Resource Push` 已从仓库删除。部署切换后可以清理旧 GitHub/Worker 上的
+   `UPSTREAM_SUBSCRIPTION_URL`、`ADMIN_API_TOKEN` 和旧上传工作流专用凭据。
 
 ## 5. 用户开通与管理
 
@@ -301,7 +224,7 @@ Worker 子请求的 TLS/H2 指纹由 workerd 决定，代码层面无法伪装�
 `user_provisioned` 审计事件。成员资格由 Access 应用的策略（Casdoor 登录规则）
 决定；D1 表只用于额度覆盖、审计和封禁。
 
-流量字段保持 `NULL` 时，客户端显示上游响应中的 `Subscription-Userinfo`。若要
+流量字段保持 `NULL` 时，客户端使用发布记录中的流量信息（如有）。若要
 在 D1 中覆盖某用户额度，`quota_upload`、`quota_download`、`quota_total` 使用
 字节，`quota_expire` 使用 Unix 秒时间戳：
 
@@ -356,9 +279,8 @@ Worker 和 Access 验证通过后，打开 **Actions > Team Edition Build > Run 
 - Worker 返回 561：D1 用户查询失败，Worker 日志里有 `user lookup failed` 详情。
 - Worker 返回 403：该用户被禁用（`enabled = 0`），或 Access JWT 缺少 `sub`。
 - JWT audience 错误：`ACCESS_AUD` 不是保护当前 API 域名的那个 Access 应用 AUD。
-- Worker 返回 502：上游拉取失败。看日志 `upstream fetch failed` 的状态码与响应体片段：
-  403 且 body 为 Cloudflare "Attention Required" 拦截页 → 上游 WAF 拦截机房出口，
-  改用 4c 推送模式；404 → 链接路径错误；返回内容超过 10 MiB 同样返回 502。
+- 上传时 Worker 返回 502 或 503：检查测速服务的 HTTPS 地址、共享令牌和 Mihomo 服务是否可用。
+- 桌面订阅返回 503（No team subscription has been published）：在 `/admin` 完成首次发布。
 - Worker Action 无权限创建自定义域名：为 API Token 增加目标 Zone 的 Workers
   Routes Edit；若仍失败，再增加 DNS Edit。
 - 构建出的客户端显示“团队功能尚未配置”：`WORKER_CUSTOM_DOMAIN` 和

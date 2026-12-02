@@ -15,14 +15,11 @@
   },
   "cloudflare": {
     "bindings": {
-      "UPSTREAM_SUBSCRIPTION_URL": {
-        "description": "Secret: the real upstream subscription URL, served only to authenticated team members"
-      },
       "TEAM_DB": {
         "description": "D1 database for team members and audit events (provisioned automatically on first deploy)"
       },
       "RESOURCE_CACHE": {
-        "description": "KV namespace caching the upstream subscription body (provisioned automatically on first deploy)"
+        "description": "KV namespace serving the published team subscription (provisioned automatically on first deploy)"
       }
     }
   },

@@ -2,15 +2,14 @@
 
 团队版 API Worker：位于 Cloudflare Access 自托管应用（Managed OAuth）之后，校验
 Cloudflare 注入的 `Cf-Access-Jwt-Assertion`，在 D1 中查询用户授权，然后把受管的
-Clash 配置发给桌面端。真实订阅 URL 只存在于 Worker Secret，客户端永远拿不到。
+Clash 配置发给桌面端。管理员在 `/admin` 上传并发布本地 YAML，Worker 从 KV 读取生效版本。
 
 ## 绑定
 
 | 绑定 | 类型 | 说明 |
 | --- | --- | --- |
 | `TEAM_DB` | D1 | 团队成员与审计事件，首次部署自动创建/迁移 |
-| `RESOURCE_CACHE` | KV | 上游订阅内容缓存，首次部署自动创建 |
-| `UPSTREAM_SUBSCRIPTION_URL` | Secret | 可选兜底：真实订阅 URL，只在 Dashboard 或 wrangler 设置；推送模式验证通过后建议删除 |
+| `RESOURCE_CACHE` | KV | 已发布的团队订阅，首次部署自动创建 |
 | `TEAM_DOMAIN` / `ACCESS_AUD` | vars（dashboard 管理） | Access 团队域名与 AUD；在 Worker 的 Variables and Secrets 设置，`keep_vars` 保证重新部署不覆盖 |
 
 ## 推荐部署：连接 GitHub（Workers Builds）
@@ -45,20 +44,19 @@ Clash 配置发给桌面端。真实订阅 URL 只存在于 Worker Secret，客�
    `clash-verge-team` 与 KV 命名空间 `clash-verge-rev-resource-cache`，
    把返回的 id 临时写进本次构建使用的 wrangler.toml，并应用全部 D1 migrations。
    重复部署幂等，已存在的资源直接复用。
-5. 在 Worker → **Settings → Variables and Secrets** 添加以下配置。四个 Secret 的名称和用途保持固定；真实值不要写入 `wrangler.toml`、仓库或客户端资源：
+5. 在 Worker → **Settings → Variables and Secrets** 添加以下配置。Secret 的真实值不要写入 `wrangler.toml`、仓库或客户端资源：
 
    | 变量 | 类型 | 内容 |
    | --- | --- | --- |
    | `TEAM_DOMAIN` | Text | Access 团队域名，如 `https://your-team.cloudflareaccess.com` |
    | `ACCESS_AUD` | Text | Access 应用的 Application Audience (AUD) tag |
-   | `UPSTREAM_SUBSCRIPTION_URL` | Secret 1/4 | 真实订阅 URL；推送模式验证通过后可删除 |
+   | `SUBSCRIPTION_PROBE_URL` | Text | Mihomo 测速服务的 HTTPS `/test` 地址 |
    | `DEFAULT_TEAM_NAME` | Text（可选） | 团队显示名；不填用代码默认值 |
-   | `CACHE_TTL_SECONDS` | Text（可选） | KV 缓存秒数；不填默认 300 |
-   | `ADMIN_API_TOKEN` | Secret 2/4（推送模式可选） | 住宅 runner 推送配置用的长随机令牌；不授予 `/admin` 或用户管理权限 |
+   | `SUBSCRIPTION_PROBE_TOKEN` | Secret | 测速服务与 Worker 共用的长随机令牌 |
    | `ADMIN_EMAIL` | Text（管理员入口） | 允许访问 `/admin` 和 `/v1/admin/*` 的 Access 身份邮箱；可继续使用此旧变量，并按需增加 `ADMIN_EMAIL_1`、`ADMIN_EMAIL_2` 等变量；未设置任何管理员邮箱时管理员接口停用 |
    | `TAILSCALE_TAILNET` | Text | Tailscale Tailnet ID；不要填写 `https://`，也不要改写或拼接域名 |
-   | `TAILSCALE_OAUTH_CLIENT_ID` | Secret 3/4 | Tailscale OAuth client ID；需授权 `auth_keys`、`devices:core` 及 `tag:team-user`、`tag:team-admin` |
-   | `TAILSCALE_OAUTH_CLIENT_SECRET` | Secret 4/4 | Tailscale OAuth client secret |
+   | `TAILSCALE_OAUTH_CLIENT_ID` | Secret | Tailscale OAuth client ID；需授权 `auth_keys`、`devices:core` 及 `tag:team-user`、`tag:team-admin` |
+   | `TAILSCALE_OAUTH_CLIENT_SECRET` | Secret | Tailscale OAuth client secret |
    | `DEFAULT_TAILSCALE_KEY_EXPIRY_SECONDS` | Text（可选） | 桌面端 auth key 默认有效期（秒）；缺省 604800（7 天），仅接受 86400–7776000（1–90 天）区间内的值 |
 
    保存后立即生效；`keep_vars` 保证之后每次 push 重新部署时都保留这里的
@@ -75,7 +73,7 @@ Clash 配置发给桌面端。真实订阅 URL 只存在于 Worker Secret，客�
 - 如果 Workers Builds 的构建身份没有创建 D1/KV 的权限（部署日志报权限错误），
   在 Dashboard 手工创建同名资源即可——下次构建会按名称复用；或者改用下方的
   GitHub Action 兜底路径。
-- `DEFAULT_TEAM_NAME`、`CACHE_TTL_SECONDS` 由 dashboard 管理（可选，代码内置
+- `DEFAULT_TEAM_NAME` 由 dashboard 管理（可选，代码内置
   默认值）。wrangler.toml 不含 `[vars]`，部署不会覆盖 dashboard 里的任何变量。
 - `TAILSCALE_TAILNET` 填 Tailscale 管理后台显示的 Tailnet ID。Tailnet ID 是 Tailscale
   API v2 推荐使用的标识，Worker 会原样作为 `/tailnet/:tailnet` 的路径参数使用，仅做
@@ -131,7 +129,8 @@ login`，并把 `.env.example` 复制为 `.env` 填好（`.env` 已被 git 忽�
 | `GET /healthz` | 无 | 存活探测 |
 | `GET /v1/desktop/account` | Access JWT（首登自动建档） | 账户与额度信息 |
 | `GET /v1/desktop/profile` | Access JWT（首登自动建档） | 受管 Clash YAML（ETag/304） |
-| `PUT /v1/admin/resource` | `ADMIN_API_TOKEN`（Bearer；仅资源推送，不授予管理员权限） | 推送受管配置内容（推送模式） |
+| `POST /v1/admin/resource` | Access 管理员 | 校验上传文件、测速并返回发布凭据 |
+| `PUT /v1/admin/resource` | Access 管理员与发布凭据 | 发布已测试的原文件 |
 | `GET /admin` | Access JWT（`ADMIN_EMAIL` 或 `ADMIN_EMAIL_<num>`） | Tailscale 管理页面 |
 | `/v1/admin/users/*`、`/v1/admin/devices/*` | Access JWT（`ADMIN_EMAIL` 或 `ADMIN_EMAIL_<num>`） | 用户角色与设备管理；`DELETE /v1/admin/devices/offline` 可一键清理所有离线设备 |
 | `/v1/desktop/tailscale/*` | Access JWT | 桌面端 Tailscale key、设备登记与退出 |

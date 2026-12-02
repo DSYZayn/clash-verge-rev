@@ -99,7 +99,7 @@ const lines = [
   `workers_dev = ${customDomain ? 'false' : 'true'}`,
   'keep_vars = true',
   '',
-  // DEFAULT_TEAM_NAME / CACHE_TTL_SECONDS have in-code defaults and live in
+  // DEFAULT_TEAM_NAME and SUBSCRIPTION_PROBE_URL live in
   // the dashboard; repo-managed [vars] entries would overwrite dashboard
   // values on every deploy even with keep_vars.
   ...(managedVars.length ? ['[vars]', ...managedVars, ''] : []),

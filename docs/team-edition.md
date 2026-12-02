@@ -105,11 +105,11 @@ See [`team-worker/README.md`](../team-worker/README.md) and the detailed
 
 1. Create D1 and KV resources and copy their IDs into `wrangler.toml`.
 2. Fill `TEAM_DOMAIN` and `ACCESS_AUD`.
-3. Store the true URL with `wrangler secret put UPSTREAM_SUBSCRIPTION_URL`.
+3. Configure the Mihomo test service and the Worker’s probe URL and secret.
 4. Apply migrations and deploy.
 5. Put the Worker custom domain behind the same Access application whose
    Managed OAuth metadata the desktop app uses.
-6. Insert authorized users into the D1 `users` table.
+6. Set the Access administrator email, open `/admin`, and upload and publish the profile.
 
 The upstream URL exists only as a Worker secret. The desktop receives YAML,
 `ETag`, and `Subscription-Userinfo`; it never receives the upstream URL.
