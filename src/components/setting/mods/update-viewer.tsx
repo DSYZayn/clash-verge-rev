@@ -1,5 +1,4 @@
 import { alpha, Box, Button, LinearProgress } from '@mui/material'
-import type { DownloadEvent } from '@tauri-apps/plugin-updater'
 import { useLockFn } from 'ahooks'
 import type { Ref } from 'react'
 import {
@@ -15,7 +14,13 @@ import type { Options as ReactMarkdownOptions } from 'react-markdown'
 
 import { BaseDialog, DialogRef } from '@/components/base'
 import { useUpdate } from '@/hooks/use-update'
-import { restartApp } from '@/services/cmds'
+import type { DownloadEvent } from '@/services/bindings'
+import {
+  cancelUpdateDownload,
+  installUpdate,
+  restartApp,
+} from '@/services/cmds'
+import { mutate } from '@/services/mutate'
 import { showNotice } from '@/services/notice-service'
 import { useSetUpdateState, useUpdateState } from '@/services/states'
 import { openExternalUrl } from '@/utils/open-external-url'
@@ -67,12 +72,10 @@ const LazyReactMarkdown = lazy(async () => {
     { default: ReactMarkdown },
     { default: rehypeRaw },
     { default: rehypeSanitize, defaultSchema },
-    { default: remarkGfm },
   ] = await Promise.all([
     import('react-markdown'),
     import('rehype-raw'),
     import('rehype-sanitize'),
-    import('remark-gfm'),
   ])
 
   const sanitizeSchema = {
@@ -99,7 +102,6 @@ const LazyReactMarkdown = lazy(async () => {
     default: (props: ReactMarkdownOptions) => (
       <ReactMarkdown
         {...props}
-        remarkPlugins={[remarkGfm, ...(props.remarkPlugins ?? [])]}
         rehypePlugins={[rehypeRaw, [rehypeSanitize, sanitizeSchema]]}
       />
     ),
@@ -179,7 +181,6 @@ export function UpdateViewer({ ref }: { ref?: Ref<DialogRef> }) {
   const setUpdateState = useSetUpdateState()
 
   const { updateInfo } = useUpdate()
-  const activeUpdate = updateInfo
 
   const [downloaded, setDownloaded] = useState(0)
   const [total, setTotal] = useState(0)
@@ -196,9 +197,7 @@ export function UpdateViewer({ ref }: { ref?: Ref<DialogRef> }) {
   }, [downloaded, total])
 
   useImperativeHandle(ref, () => ({
-    open: () => {
-      setOpen(true)
-    },
+    open: () => setOpen(true),
     close: () => setOpen(false),
   }))
 
@@ -219,24 +218,24 @@ export function UpdateViewer({ ref }: { ref?: Ref<DialogRef> }) {
 
   const activeLanguage = i18n.resolvedLanguage ?? i18n.language
   const markdownContent = useMemo(() => {
-    if (!activeUpdate?.body) {
+    if (!updateInfo?.body) {
       return t('settings.modals.update.messages.available')
     }
     if (!shouldShowReleaseNotes(activeLanguage)) {
       return t('settings.modals.update.messages.available')
     }
-    return activeUpdate?.body
-  }, [activeLanguage, t, activeUpdate])
+    return updateInfo?.body
+  }, [activeLanguage, t, updateInfo])
 
   const breakChangeFlag = useMemo(() => {
-    if (!activeUpdate?.body) {
+    if (!updateInfo?.body) {
       return false
     }
-    return activeUpdate?.body.toLowerCase().includes('break change')
-  }, [activeUpdate])
+    return updateInfo?.body.toLowerCase().includes('break change')
+  }, [updateInfo])
 
   const onUpdate = useLockFn(async () => {
-    if (!activeUpdate?.body) return
+    if (!updateInfo?.body) return
     if (breakChangeFlag) {
       showNotice.error('settings.modals.update.messages.breakChangeError')
       return
@@ -273,8 +272,19 @@ export function UpdateViewer({ ref }: { ref?: Ref<DialogRef> }) {
     }
 
     try {
-      await activeUpdate.downloadAndInstall(onDownloadEvent)
-      await restartApp()
+      const result = await mutate(
+        () => installUpdate(updateInfo.version, onDownloadEvent),
+        {
+          id: 'install-app-update',
+          errorNotice: false,
+        },
+      )
+      if (result.ok && result.value) {
+        await mutate(() => restartApp(), {
+          id: 'restart-app',
+          errorNotice: false,
+        })
+      }
     } catch (err: any) {
       showNotice.error(err)
     } finally {
@@ -309,7 +319,7 @@ export function UpdateViewer({ ref }: { ref?: Ref<DialogRef> }) {
             }}
           >
             {t('settings.modals.update.title', {
-              version: activeUpdate?.version ?? '',
+              version: updateInfo?.version ?? '',
             })}
           </Box>
           <Button
@@ -317,14 +327,12 @@ export function UpdateViewer({ ref }: { ref?: Ref<DialogRef> }) {
             size="small"
             sx={{ whiteSpace: 'nowrap' }}
             onClick={() => {
-              const target = activeUpdate?.version
-              if (!target) return
-              // Team builds are published to the fork's rolling team-latest release;
-              // vanilla builds keep the upstream per-version tag page.
+              const version = updateInfo?.version
+              if (!version) return
               openUrlWithNotice(
-                target?.includes('-team')
+                version.includes('-team')
                   ? 'https://github.com/DSYZayn/clash-verge-rev/releases/tag/team-latest'
-                  : `https://github.com/clash-verge-rev/clash-verge-rev/releases/tag/v${target}`,
+                  : `https://github.com/clash-verge-rev/clash-verge-rev/releases/tag/v${version}`,
               )
             }}
           >
@@ -343,7 +351,15 @@ export function UpdateViewer({ ref }: { ref?: Ref<DialogRef> }) {
       okBtn={t('settings.modals.update.actions.update')}
       cancelBtn={t('shared.actions.cancel')}
       onClose={() => setOpen(false)}
-      onCancel={() => setOpen(false)}
+      onCancel={() => {
+        if (updateState) {
+          void mutate(() => cancelUpdateDownload(), {
+            id: 'cancel-update-download',
+            errorNotice: false,
+          }).catch(showNotice.error)
+        }
+        setOpen(false)
+      }}
       onOk={onUpdate}
     >
       <Box

@@ -21,10 +21,12 @@ import {
 } from '@/components/base'
 import { useClash } from '@/hooks/use-clash'
 import { enhanceProfiles } from '@/services/cmds'
+import { mutate } from '@/services/mutate'
 import { showNotice } from '@/services/notice-service'
 import getSystem from '@/utils/get-system'
 import { areValidIpCidrs } from '@/utils/network'
 
+import { DnsModeSwitch } from './dns-mode-switch'
 import { StackModeSwitch } from './stack-mode-switch'
 
 const OS = getSystem()
@@ -51,7 +53,7 @@ export function TunViewer({ ref }: { ref?: Ref<DialogRef> }) {
 
   const [open, setOpen] = useState(false)
   const [values, setValues] = useState({
-    stack: 'mixed',
+    stack: 'mips',
     device: OS === 'macos' ? 'utun1024' : 'Mihomo',
     autoRoute: true,
     routeExcludeAddress: '',
@@ -60,6 +62,7 @@ export function TunViewer({ ref }: { ref?: Ref<DialogRef> }) {
     dnsHijack: ['any:53'],
     strictRoute: false,
     mtu: 1500,
+    dnsMode: '',
   })
 
   const routeExcludeAddressItems = splitRouteExcludeAddress(
@@ -81,7 +84,7 @@ export function TunViewer({ ref }: { ref?: Ref<DialogRef> }) {
       const computedAutoRedirect =
         OS === 'linux' ? (nextAutoRoute ? rawAutoRedirect : false) : false
       setValues({
-        stack: clash?.tun.stack ?? 'gvisor',
+        stack: clash?.tun.stack ?? 'mips',
         device: clash?.tun.device ?? (OS === 'macos' ? 'utun1024' : 'Mihomo'),
         autoRoute: nextAutoRoute,
         routeExcludeAddress: mergeRouteExcludeAddress(
@@ -92,6 +95,7 @@ export function TunViewer({ ref }: { ref?: Ref<DialogRef> }) {
         dnsHijack: clash?.tun['dns-hijack'] ?? ['any:53'],
         strictRoute: clash?.tun['strict-route'] ?? false,
         mtu: clash?.tun.mtu ?? 1500,
+        dnsMode: clash?.tun['dns-mode'] ?? '',
       })
     },
     close: () => setOpen(false),
@@ -125,6 +129,7 @@ export function TunViewer({ ref }: { ref?: Ref<DialogRef> }) {
           : {}),
         'auto-detect-interface': values.autoDetectInterface,
         'dns-hijack': values.dnsHijack[0] === '' ? [] : values.dnsHijack,
+        'dns-mode': values.dnsMode,
         'strict-route': values.strictRoute,
         mtu: values.mtu ?? 1500,
       }
@@ -138,7 +143,10 @@ export function TunViewer({ ref }: { ref?: Ref<DialogRef> }) {
       )
       setOpen(false)
       showNotice.success('settings.modals.tun.messages.applied')
-      void enhanceProfiles().catch((err: any) => {
+      void mutate(() => enhanceProfiles(), {
+        id: 'enhance-profiles',
+        errorNotice: false,
+      }).catch((err: any) => {
         showNotice.error(err)
       })
     } catch (err: any) {
@@ -157,7 +165,7 @@ export function TunViewer({ ref }: { ref?: Ref<DialogRef> }) {
             size="small"
             onClick={async () => {
               const tun: IConfigData['tun'] = {
-                stack: 'gvisor',
+                stack: 'mips',
                 device: OS === 'macos' ? 'utun1024' : 'Mihomo',
                 'auto-route': true,
                 ...(OS === 'linux'
@@ -170,11 +178,12 @@ export function TunViewer({ ref }: { ref?: Ref<DialogRef> }) {
                 'route-exclude-address': mergeRouteExcludeAddress(
                   clash?.tun['route-exclude-address'],
                 ),
+                'dns-mode': '',
                 'strict-route': false,
                 mtu: 1500,
               }
               setValues({
-                stack: 'gvisor',
+                stack: 'mips',
                 device: OS === 'macos' ? 'utun1024' : 'Mihomo',
                 autoRoute: true,
                 routeExcludeAddress: mergeRouteExcludeAddress(
@@ -185,6 +194,7 @@ export function TunViewer({ ref }: { ref?: Ref<DialogRef> }) {
                 dnsHijack: ['any:53'],
                 strictRoute: false,
                 mtu: 1500,
+                dnsMode: '',
               })
               await patchClash({ tun })
               await mutateClash(
@@ -219,6 +229,25 @@ export function TunViewer({ ref }: { ref?: Ref<DialogRef> }) {
               }))
             }}
           />
+        </ListItem>
+
+        <ListItem sx={{ padding: '5px 2px' }}>
+          <ListItemText
+            primary={t('settings.modals.tun.fields.dnsMode')}
+            sx={{ maxWidth: 'fit-content' }}
+          />
+          <TooltipIcon
+            title={t('settings.modals.tun.tooltips.dnsMode')}
+            sx={{ opacity: 0.7 }}
+          />
+          <Box sx={{ marginLeft: 'auto' }}>
+            <DnsModeSwitch
+              value={values.dnsMode}
+              onChange={(value) => {
+                setValues((v) => ({ ...v, dnsMode: value }))
+              }}
+            />
+          </Box>
         </ListItem>
 
         <ListItem sx={{ padding: '5px 2px' }}>

@@ -1,3 +1,8 @@
+## v3.1.0
+
+- 合并 Clash Verge Rev v2.5.10 的功能与修复
+- 团队管理员可上传本地 YAML、查看节点测速结果并发布订阅
+
 ## v3.0.0
 
 - 新增上游 v2.5.5 的功能与修复，保留团队账户、受管订阅和团队版更新渠道
@@ -6,38 +11,51 @@
 - 优化出口检测，区分 WARP 出口、普通探针出口与隧道接入节点
 
 ## Upstream v2.5.5
+<!-- Release-notes skeleton. Entries accumulate in ./Changelog.md as PRs land;
+     before publishing a release, distill them:
+     - user-visible changes only — no dev tooling, CI fixes, or refactors whose
+       effect is already covered by another entry
+     - describe outcomes, not internals: no internal module names, IPC or
+       protocol details, or implementation mechanics — write what the user
+       observes, not how the code achieves it
+     - one line per theme: merge entries that share a root cause
+     - each entry fits a single readable line (about 60 CJK characters); if it
+       overflows, it is packing multiple themes or detail that belongs in the
+       linked issue/PR — split it or drop the detail
+     - line grammar: open with a verb (修复/新增/优化), with the platform
+       first (Windows/macOS/Linux) when the change is platform-specific;
+       merge sub-symptoms as 主题：症状、症状; full-width punctuation,
+       「」 for UI labels, backticks for config keys and commands
+     - platform entries sit under their platform heading (bold, emoji
+       prefixed, ordered Windows/macOS/Linux, combined for pairs like
+       macOS/Linux) at the end of their section;
+       scripts-workflow/group_platforms.sh regroups, --check verifies
+     HTML comments are stripped by the update dialog's sanitizer and hidden on
+     GitHub, so they never reach users. -->
+## v2.5.10
 
 <details>
 <summary><strong> 🐞 修复问题 </strong></summary>
 
-- 修复不同来源的订阅或规则集共用缓存路径时，服务模式无法启动内核的问题
-- 优化文件错误日志，显示具体文件路径和失败原因
-- 修复 DNS 覆写：空内容报错、初始值覆盖已有设置、已填写字段残留原配置、空字段在高级编辑器中缺失
-- 修复 DNS 覆写中已填写的字段被 Merge 或 Script 覆盖的问题，空字段继续使用扩展配置
-- 修复 Merge 覆写 DNS 策略、过滤条件和 hosts 时，旧条目仍被保留的问题
-- 修复首次以管理员身份启动后，系统服务因数据目录所有权不符而拒绝启动内核的问题
-- 修复重新安装服务后内核缺失、无法继续使用 Sidecar 的问题
-- 修复内核未运行时，首页仍显示服务模式的问题
-- 修复服务重装重复请求管理员授权、卸载后误报失败的问题
+- 修复全局模式缺少 `GLOBAL` 策略组，无法单独选择全局出口
+- 修复服务模式下，SSH 节点的 `private-key` 使用私钥文件时内核无法启动
+- 修复服务模式下，内核更新的 GEO 数据库不会同步回应用目录，导致使用新分类的规则无法通过校验
+- 修复订阅的 DNS 配置变化后，「DNS 覆写」实际已关闭但开关仍显示开启且没有提示
 
 **🖥️ Windows**
 
-- 修复 Windows 服务因路径或目录权限问题无法启动时，缺少重新安装服务的提示
-- 修复 Windows 服务回退检查失败后状态未更新、无法重新尝试 Sidecar 的问题
+- Windows：修复安装程序重新安装或覆盖时未提示退出运行中应用，导致卸载报错或覆盖失败
 
-**🐧 Linux**
+</details>
 
-- Linux 修复安装或修复服务后仍无法启动内核、开启 TUN 模式的问题
+<details>
+<summary><strong> ✨ 新增功能 </strong></summary>
+
 
 </details>
 
 <details>
 <summary><strong> 🚀 优化改进 </strong></summary>
 
-- 优化扩展覆写配置和脚本编辑窗口，提示作用范围、执行顺序及应用设置优先级，并高亮当前步骤
-- 优化 DNS 覆写开关：按订阅独立记忆，自动关闭仅影响当前订阅，并提示作用范围
-- 优化系统服务兼容性检查：升级后服务版本或协议不兼容时，提示重新安装
-- 优化预构建资源，补充 ASN 数据库文件
-- 扩展配置或脚本写入由应用设置接管的字段时，弹出提示并在扩展日志中记录该值已被丢弃
 
 </details>
