@@ -194,9 +194,7 @@ jobs:
 
       - name: Add Rust Target
         if: *selected
-        run: |
-          rustup target add ${{ matrix.target }} --toolchain 1.98.1 || rustup target add ${{ matrix.target }}
-          rustup target list --installed
+        run: rustup target add ${{ matrix.target }}
 
       # The merge file src-tauri/tauri.team.conf.json points the updater at
       # this repository's rolling team-latest release (the base config still
